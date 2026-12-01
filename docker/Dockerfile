@@ -8,7 +8,7 @@
 # Every download is pinned to a version and, where the source publishes one, a
 # checksum, so two builds of the same commit use the same tools.
 
-FROM ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 # webosbrew's buildroot SDK: GCC 12 targeting arm-webos-linux-gnueabi, the
 # same toolchain family plx-native and moonlight-tv build with.
