@@ -320,6 +320,16 @@ pub fn has_copy(root: &Root) -> Result<bool, String> {
 /// which only root can reach, so the kernel lets it go with its holder,
 /// however that ended, and nothing in Lumen's folder can hold or wedge it.
 /// `None` while another copy (the daemon's or a `lumend icons`) holds it.
+///
+/// An `flock` belongs to the open file, which a program lumend starts
+/// while a copy runs (`iptables` or `initctl`, for S1 or the Privacy
+/// read, on other threads) shares from its fork until its exec closes it:
+/// every fd lumend opens is `O_CLOEXEC`. So the lock can outlive the copy
+/// by that moment, and a copy that tries it then hears busy, as it would
+/// beside the copy itself, and asks again soon. Nothing holds it longer:
+/// the program has exec'd or, failing that, exited. The tests run in one
+/// process, with programs started beside, and hold that off (run.rs,
+/// `forks`).
 fn lock(root: &Root, me: u32) -> Result<Option<File>, Failure> {
     let dir = Dir::open_path(&root.path(DIR)).map_err(|e| io(format!("{DIR}: {e}")))?;
     check_private(&dir.meta().map_err(io)?, me, DIR).map_err(io)?;
@@ -492,6 +502,9 @@ pub fn copy(root: &Root, bus: &dyn Bus) -> Result<Icons, Failure> {
         return Err(folders("not root"));
     }
     let app = pin(root, me).map_err(folders)?;
+    // Tests only: no program starts while the lock file is open (`lock`).
+    #[cfg(test)]
+    let _forks = crate::run::forks::locking();
     let Some(_lock) = lock(root, me)? else {
         return Ok(Icons::Busy);
     };
@@ -586,7 +599,9 @@ mod tests {
     use super::*;
     use crate::bus::fake::FakeBus;
     use serde_json::json;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
 
     struct Tv {
         base: PathBuf,
@@ -971,6 +986,9 @@ mod tests {
     fn one_copy_at_a_time_and_the_lock_goes_with_its_holder() {
         let tv = Tv::new();
         let me = crate::sys::os::euid();
+        // This test takes the lock itself: no program starts meanwhile
+        // (run.rs, `forks`).
+        let _forks = crate::run::forks::locking();
         // Another copy holds it: this one is busy and touches nothing.
         let held = lock(&tv.root, me).unwrap().expect("free");
         assert_eq!(tv.run(), Ok(Icons::Busy));
@@ -1025,14 +1043,27 @@ mod tests {
         std::fs::remove_file(tv.app().join(LOCK)).unwrap();
         // A process named as the script, `$0`, kept a shell of its own by
         // the `:` after the sleep (a shell may exec a lone last command,
-        // which would take the name away), run as `uid`.
+        // which would take the name away), run as `uid`. It counts as
+        // running once it says so, as the real script links its lock to
+        // its pid from inside: `spawn` may return while the exec is under
+        // way and /proc/<pid>/cmdline still reads empty. By then it holds
+        // no fd of this process either (run.rs, `forks`).
         let script = |uid: Option<u32>| {
             let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", "sleep 5; :", "lumen-icons.sh"]);
+            cmd.args(["-c", "echo up; sleep 5; :", "lumen-icons.sh"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
             if let Some(uid) = uid {
                 std::os::unix::process::CommandExt::uid(&mut cmd, uid);
             }
-            cmd.spawn().ok()
+            let _forks = crate::run::forks::starting();
+            let mut child = cmd.spawn().ok()?;
+            let mut said = String::new();
+            if let Some(out) = child.stdout.take() {
+                let _ = BufReader::new(out).read_line(&mut said);
+            }
+            assert_eq!(said, "up\n", "the script's stand-in never ran");
+            Some(child)
         };
         let run_beside = |child: &mut std::process::Child| {
             let lock = tv.app().join(LOCK);
