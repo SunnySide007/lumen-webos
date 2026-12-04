@@ -7,10 +7,10 @@ TV when no SSH key works because the PC that held it is gone.
 
 probe exits 0 when the port takes a connection, 1 when it does not. addkey
 keeps root's authorized_keys as it was in authorized_keys.before-rekey-STAMP,
-adds the key unless its line is there already, and exits 0 once the TV says it
-did. Telnet is a root shell for anyone on the network, without a password: it
-is the owner's own switch in Homebrew Channel, and rekey turns it off again
-over SSH right after.
+adds the key unless a line that is not a comment holds it already, and exits 0
+once the TV says it did. Telnet is a root shell for anyone on the network,
+without a password: it is the owner's own switch in Homebrew Channel, and
+rekey turns it off again over SSH right after.
 """
 
 import re
@@ -85,15 +85,28 @@ def read_until(sock, marker, seconds):
 
 
 def add_command(key_line, stamp):
-    """The one line the TV's shell runs. KEY''-ADDED: the shell's echo of the
-    command can't match the marker; only what echo prints can."""
+    """The one line the TV's shell runs. The key counts as there only on a
+    line that is not a comment (# first, after any blanks), as sshd and
+    dropbear read the file. KEY''-ADDED: the shell's echo of the command
+    can't match the marker; only what echo prints can."""
     blob = KEY_LINE.match(key_line).group(1)
     return (
         "umask 077; d=/home/root/.ssh; f=$d/authorized_keys; mkdir -p $d; chmod 700 $d; "
         "[ -f $f ] && cp -p $f $f.before-rekey-" + stamp + "; "
-        "grep -qF '" + blob + "' $f 2>/dev/null || printf '\\n%s\\n' '" + key_line + "' >> $f; "
+        "grep -v '^[[:space:]]*#' $f 2>/dev/null | grep -qF '" + blob + "' || "
+        "printf '\\n%s\\n' '" + key_line + "' >> $f; "
         "chmod 600 $f; echo keys: $(grep -c . $f); echo KEY''-ADDED"
     )
+
+
+# Control characters, but for line breaks and tabs: what the TV says is
+# printed here, and must not move the cursor or change the terminal.
+CONTROL = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+
+
+def printable(text):
+    """text without the control characters a terminal would act on."""
+    return CONTROL.sub('', text.replace('\r\n', '\n'))
 
 
 def probe(host, port):
@@ -128,7 +141,7 @@ def addkey(host, keyfile, stamp, port):
             print(f'the TV says {line.strip()}')
     if MARKER not in said:
         print('telnet.py: the TV did not confirm the key; what it said:', file=sys.stderr)
-        print(said, file=sys.stderr)
+        print(printable(said), file=sys.stderr)
         return 1
     return 0
 

@@ -23,16 +23,18 @@
 #                                  encrypted with a passphrase: .env,
 #                                  private/, shell/assets/art-owner/,
 #                                  tools/out/ and the newest backup, never a
-#                                  private key or a link. FILE goes outside
-#                                  the repository
+#                                  PC's private key or a link (the backup
+#                                  holds the TV's own host keys). FILE goes
+#                                  outside the repository
 #   tools/handoff.sh import FILE   unpack an export here: each file goes where
 #                                  none is, and one that differs from what is
 #                                  here waits in tools/out/handoff/
 #
 # add, rekey and forget keep authorized_keys as it was beside it on the TV,
 # as authorized_keys.before-<command>-<time>. Which keys open the TV is the
-# owner's to say (docs/safety.md, rule 6). The passphrase is typed here, or
-# comes from LUMEN_HANDOFF_PASS.
+# owner's to say (docs/safety.md, rule 6). This PC's key is the one SSH logs
+# in with, $TV_KEY, and its .pub must hold the same key. The passphrase is
+# typed here, or comes from LUMEN_HANDOFF_PASS.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -44,8 +46,10 @@ REPO=${LUMEN_HANDOFF_REPO:-$ROOT}
 ENV_FILE=${LUMEN_ENV_FILE:-$REPO/.env}
 BACKUPS=${LUMEN_BACKUP_DIR:-$HOME/Documents/Lumen-backups}
 AK=/home/root/.ssh/authorized_keys
-# Lumen Remote's own line, as profiles/remote/remove.sh finds it.
+# Lumen Remote's own line, as profiles/remote/remove.sh finds it, and this
+# PC's key for it, as tools/remote.sh keeps it.
 REMOTE_LINE='^restrict,command="/var/lib/lumen/remote/lumen-ctl serve" ssh-ed25519 [A-Za-z0-9+/]*=* lumen-remote$'
+REMOTE_KEY=${LUMEN_REMOTE_KEYDIR:-$HOME/.lumen/remote}/id_ed25519
 
 usage() {
     sed -n '2,/^set -eu$/{/^set -eu$/d;s/^# \{0,1\}//;p;}' "$0"
@@ -62,9 +66,20 @@ no_args() {
 
 WORK=
 ECHO_OFF=
+# Set from the moment rekey finds Telnet on until it finds port 23 closed:
+# while it is set, every way out says that Telnet may still be on.
+TELNET_ON=
+# export's half-written archive, while openssl writes it.
+PART=
 cleanup() {
     if [ -n "$ECHO_OFF" ]; then
         stty echo 2>/dev/null || true
+    fi
+    if [ -n "$TELNET_ON" ]; then
+        echo "handoff.sh: Telnet may still be on, a root shell for anyone on the network without a password: turn it off in Homebrew Channel's settings, or run tools/handoff.sh rekey again once SSH takes this PC's key" >&2
+    fi
+    if [ -n "$PART" ]; then
+        rm -f "$PART"
     fi
     if [ -n "$WORK" ]; then
         rm -rf "$WORK"
@@ -131,6 +146,33 @@ fingerprint() {
     ssh-keygen -l -E sha256 -f "$WORK/key.pub" 2>/dev/null | cut -d' ' -f2
 }
 
+# this_pc: this PC's TV key into ME_LINE, as its .pub's line, once ssh-keygen
+# finds the same key in $TV_KEY, the private key SSH logs in with; else why
+# not into WHY. Every "never this PC's key" check goes by it, so a .pub that
+# holds another key never lets forget take out the key SSH uses. A key with
+# a passphrase asks for it here.
+this_pc() {
+    ME_LINE=''
+    WHY=''
+    if [ ! -f "$TV_KEY" ]; then
+        WHY="no SSH key at $TV_KEY (docs/setup.md, section 2, makes one)"
+        return 1
+    fi
+    if ! pub=$(key_line "$TV_KEY.pub"); then
+        WHY="$TV_KEY.pub is not one ed25519 public key with a plain comment (letters, digits and ._@-)"
+        return 1
+    fi
+    if ! priv=$(ssh-keygen -y -f "$TV_KEY" 2>/dev/null); then
+        WHY="ssh-keygen -y -f $TV_KEY could not read the key in it"
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$priv" | tr -d '\r' | cut -d' ' -f1,2)" != "$(printf '%s\n' "$pub" | cut -d' ' -f1,2)" ]; then
+        WHY="$TV_KEY.pub holds another key than $TV_KEY, the one SSH logs in with (ssh-keygen -y -f $TV_KEY prints its own)"
+        return 1
+    fi
+    ME_LINE=$pub
+}
+
 # A Python 3 that runs: PYTHON if set, else python3 or python. Windows's
 # Store alias answers to both names without being Python, so each is tried.
 find_python() {
@@ -175,6 +217,22 @@ under() {
     return 1
 }
 
+# gitless PATH: does no part of PATH name git's folder? In any letter case,
+# which Windows folds, with the dots and blanks Windows drops from the end of
+# a name, or by its short name.
+gitless() {
+    ! printf '%s\n' "$1" | grep -iqE '(^|/)(\.git[. ]*|git~[0-9]+)(/|:|$)'
+}
+
+# placeable PATH: is PATH, in the repository, one that export takes and
+# import may place? Never .git, .githooks or anything else git reads.
+placeable() {
+    case $1 in
+        .env | private/?* | shell/assets/art-owner/?* | tools/out/?*) gitless "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
 # The newest of tools/backup.sh's folders, which are named for the time.
 newest_backup() {
     newest=
@@ -201,6 +259,11 @@ crypt() {
 ask_pass() {
     if [ -n "${LUMEN_HANDOFF_PASS:-}" ]; then
         PASS=$LUMEN_HANDOFF_PASS
+        # openssl -pass stdin reads one line: the rest would not count.
+        case $PASS in
+            *'
+'*) die "LUMEN_HANDOFF_PASS holds a line break, and only its first line would count; nothing was written" ;;
+        esac
         return 0
     fi
     [ -t 0 ] || die "the passphrase is typed in a terminal, or comes from LUMEN_HANDOFF_PASS"
@@ -270,10 +333,10 @@ cmd_check() {
         row missing "TV_HOST: copy .env.example to .env and fill it in"
         need=1
     fi
-    if [ -f "$TV_KEY" ] && line=$(key_line "$TV_KEY.pub"); then
-        row ok "this PC's TV key, $(fingerprint "$line")"
+    if this_pc; then
+        row ok "this PC's TV key, $(fingerprint "$ME_LINE")"
     else
-        row missing "this PC's TV key, $TV_KEY and .pub (docs/setup.md, section 2)"
+        row missing "this PC's TV key: $WHY"
         need=1
     fi
     echo "the TV:"
@@ -294,7 +357,7 @@ cmd_check() {
         row none "a backup: tools/backup.sh makes one"
     fi
     echo "never moved (each PC makes its own):"
-    piece "$HOME/.lumen/remote/id_ed25519" "Lumen Remote's key" "tools/remote.sh keygen, then install"
+    piece "$REMOTE_KEY" "Lumen Remote's key" "tools/remote.sh keygen, then install"
     return $need
 }
 
@@ -302,6 +365,16 @@ cmd_add() {
     [ $# -eq 1 ] || die "usage: tools/handoff.sh add FILE.pub"
     line=$(key_line "$1") ||
         die "$1 is not one ed25519 public key with a plain comment (letters, digits and ._@-)"
+    # Lumen Remote's key opens the TV only through its own restricted line,
+    # which tools/remote.sh install writes; as a line of add's it would be a
+    # root shell for the phone.
+    case $line in
+        *" lumen-remote") die "$1 is Lumen Remote's key (its comment says so): tools/remote.sh install gives it its own restricted line" ;;
+    esac
+    if [ -f "$REMOTE_KEY.pub" ] &&
+        [ "$(tr -d '\r' <"$REMOTE_KEY.pub" | awk 'NF >= 2 { print $2; exit }')" = "$(echo "$line" | cut -d' ' -f2)" ]; then
+        die "$1 is this PC's Lumen Remote key, $REMOTE_KEY.pub: tools/remote.sh install gives it its own restricted line"
+    fi
     load_env
     work
     s=$(stamp)
@@ -312,22 +385,18 @@ cmd_add() {
     echo "on that PC, tools/handoff.sh check now finds that the TV takes it"
 }
 
-telnet_still_on() {
-    echo "handoff.sh: Telnet is still on, a root shell for anyone on the network: turn it off in Homebrew Channel's settings" >&2
-}
-
-# Telnet off over SSH, then up to 5 s for port 23 to close.
+# Telnet off over SSH, then up to 5 s for port 23 to close. Only a closed
+# port clears TELNET_ON; until then, every way out warns (cleanup).
 telnet_off() {
-    "$TV" script "$HERE/telnet-off.sh"
+    "$TV" script "$HERE/telnet-off.sh" ||
+        die "could not turn Telnet off over SSH (tools/tv.sh script $HERE/telnet-off.sh failed)"
     i=0
     while telnet_py probe "$TV_HOST"; do
         i=$((i + 1))
-        if [ $i -ge 5 ]; then
-            telnet_still_on
-            exit 1
-        fi
+        [ $i -lt 5 ] || die "Telnet still answers on $TV_HOST port 23 after telnet-off.sh"
         sleep 1
     done
+    TELNET_ON=
     echo "Telnet is off: nothing answers on $TV_HOST port 23"
 }
 
@@ -335,15 +404,16 @@ cmd_rekey() {
     no_args "$@"
     load_env
     [ -n "$TV_HOST" ] || die "TV_HOST is not set: copy .env.example to .env and fill it in"
-    [ -f "$TV_KEY" ] || die "no SSH key at $TV_KEY (docs/setup.md, section 2, makes one)"
-    line=$(key_line "$TV_KEY.pub") ||
-        die "$TV_KEY.pub is not one ed25519 public key with a plain comment (letters, digits and ._@-)"
+    this_pc || die "$WHY"
     PY=$(find_python) ||
         die "rekey needs Python 3, from python.org (Windows's Store alias is not Python); PYTHON may name it"
     work
+    # What goes to the TV is the line just checked against $TV_KEY.
+    printf '%s\n' "$ME_LINE" >"$WORK/this-pc.pub"
     if "$TV" check >/dev/null 2>&1; then
         echo "the TV takes this PC's key already"
         if telnet_py probe "$TV_HOST"; then
+            TELNET_ON=1
             echo "its Telnet is on; turning it off"
             telnet_off
         fi
@@ -362,17 +432,12 @@ turns Telnet off over SSH once the key works.
 EOF
         exit 1
     fi
+    TELNET_ON=1
     s=$(stamp)
-    echo "Telnet answers at $TV_HOST; adding this PC's key, $(fingerprint "$line")"
-    if ! telnet_py addkey "$TV_HOST" "$TV_KEY.pub" "$s"; then
-        telnet_still_on
-        exit 1
-    fi
-    if ! "$TV" check; then
-        echo "handoff.sh: the key went in over Telnet, but SSH still refuses it" >&2
-        telnet_still_on
-        exit 1
-    fi
+    echo "Telnet answers at $TV_HOST; adding this PC's key, $(fingerprint "$ME_LINE")"
+    # telnet.py says why when it fails; cleanup says Telnet may still be on.
+    telnet_py addkey "$TV_HOST" "$WORK/this-pc.pub" "$s" || exit 1
+    "$TV" check || die "the key went in over Telnet, but SSH still refuses it"
     echo "the TV takes this PC's key; authorized_keys as it was: $AK.before-rekey-$s"
     telnet_off
 }
@@ -380,10 +445,12 @@ EOF
 # The TV's authorized_keys, read into $WORK/ak, and its keys in $WORK/keys,
 # one line each: line number, fingerprint, "remote" for Lumen Remote's own
 # line or "-", type, base64, then the comment. Options before the type, such
-# as a forced command, are left out; quoted ones may hold spaces.
+# as a forced command, are left out; quoted ones may hold spaces. A line
+# that starts with #, after any blanks, is a comment to sshd and dropbear,
+# and holds no key.
 fetch_keys() {
     "$TV" run "cat $AK" </dev/null >"$WORK/ak" || die "could not read $AK on the TV"
-    tr -d '\r' <"$WORK/ak" | awk -v pat="$REMOTE_LINE" '{
+    tr -d '\r' <"$WORK/ak" | awk -v pat="$REMOTE_LINE" '/^[ \t]*#/ { next } {
         for (i = 1; i < NF; i++)
             if ($i ~ /^(ssh-|ecdsa-|sk-)/ && $(i + 1) ~ /^AAAA[A-Za-z0-9+\/]+=*$/) {
                 c = ""
@@ -402,7 +469,12 @@ cmd_keys() {
     no_args "$@"
     load_env
     work
-    mine=$(key_line "$TV_KEY.pub" | cut -d' ' -f2)
+    mine=
+    if this_pc; then
+        mine=$(echo "$ME_LINE" | cut -d' ' -f2)
+    else
+        echo "handoff.sh: $WHY; no key is marked as this PC's" >&2
+    fi
     fetch_keys
     echo "root's keys on the TV, in $AK:"
     while read -r n fp kind ktype b64 comment; do
@@ -430,8 +502,8 @@ cmd_forget() {
     esac
     [ ${#want} -eq 50 ] || die "not a fingerprint: $want (SHA256: and 43 characters)"
     load_env
-    line=$(key_line "$TV_KEY.pub") || die "no public key of this PC's at $TV_KEY.pub"
-    mine=$(echo "$line" | cut -d' ' -f2)
+    this_pc || die "$WHY"
+    mine=$(echo "$ME_LINE" | cut -d' ' -f2)
     work
     fetch_keys
     drop=
@@ -453,13 +525,49 @@ cmd_forget() {
     echo "this PC's key still works"
 }
 
+# plain FROM TO SHOWN NAME...: the plain files under each NAME in FROM,
+# copied into TO through a list made in FROM before anything is copied.
+# Links, and whatever else is neither a plain file nor a folder, are left
+# out, and said so (SHOWN, then the name). Copying the folders whole would
+# not do: Git Bash's tar -x writes what a link points to in place of the
+# link, a whole folder for a folder's or a junction's, so the copy would
+# hold no link to find. tools/out/handoff/, what imports set aside, stays.
+# Fails, saying so, when a file cannot be listed or read.
+plain() {
+    from=$1 to=$2 shown=$3
+    shift 3
+    (cd "$from" && find "$@" -path tools/out/handoff -prune -o ! -type d ! -type f -print) >"$WORK/odd" ||
+        die "could not list every file under $from; nothing was written"
+    while IFS= read -r f; do
+        if [ -L "$from/$f" ]; then
+            echo "left out $shown$f: a link"
+        else
+            echo "left out $shown$f: not a plain file"
+        fi
+    done <"$WORK/odd"
+    (cd "$from" && find "$@" -path tools/out/handoff -prune -o -type f -print0) >"$WORK/list" ||
+        die "could not list every file under $from; nothing was written"
+    [ -s "$WORK/list" ] || return 0
+    # Only the last command of a pipeline counts, so the reading side marks
+    # its own failure.
+    rm -f "$WORK/unread"
+    { (cd "$from" && tar -cf - --no-recursion --null -T "$WORK/list") || : >"$WORK/unread"; } |
+        (cd "$to" && tar -xf -) || die "could not copy the files under $from; nothing was written"
+    [ ! -e "$WORK/unread" ] || die "could not read every file under $from (tar said which); nothing was written"
+}
+
 cmd_export() {
     [ $# -eq 1 ] || die "usage: tools/handoff.sh export FILE (outside the repository)"
     out=$(resolve "$1")
     if under "$out" "$ROOT" || under "$out" "$REPO"; then
         die "refusing to write inside the repository ($out): the archive holds .env and the owner's files"
     fi
-    [ ! -e "$out" ] || die "$out is there already, and export never replaces a file"
+    if [ -e "$out" ] || [ -L "$out" ]; then
+        die "$out is there already, and export never replaces a file"
+    fi
+    if [ -e "$out.part" ] || [ -L "$out.part" ]; then
+        die "$out.part is there already, and export never writes through a file it did not make"
+    fi
     [ -d "${out%/*}" ] || die "no folder ${out%/*} for the archive"
     need_openssl
     work
@@ -467,21 +575,25 @@ cmd_export() {
     mkdir -p "$s/repo" "$s/backups"
     set --
     for p in .env private shell/assets/art-owner tools/out; do
-        if [ -e "$REPO/$p" ]; then set -- "$@" "$p"; fi
+        if [ -e "$REPO/$p" ] || [ -L "$REPO/$p" ]; then set -- "$@" "$p"; fi
     done
     if [ $# -gt 0 ]; then
-        (cd "$REPO" && tar -cf - --exclude=tools/out/handoff "$@") | (cd "$s/repo" && tar -xf -)
+        plain "$REPO" "$s/repo" repo/ "$@"
     fi
     b=$(newest_backup)
     if [ -n "$b" ]; then
-        (cd "$(dirname "$b")" && tar -cf - "${b##*/}") | (cd "$s/backups" && tar -xf -)
+        plain "$(dirname "$b")" "$s/backups" backups/ "${b##*/}"
     fi
-    # Never a private key, nor a link, which could point anywhere.
+    # No link went in; this finds one that took a file's place while it was
+    # copied, which could point anywhere.
     find "$s" -type l >"$WORK/links"
     while IFS= read -r f; do
         echo "left out ${f#"$s"/}: a link"
         rm -f "$f"
     done <"$WORK/links"
+    # Never a PC's private key. grep sees no further than the plain files:
+    # the backup's archives hold the TV's own host keys and root's .ssh,
+    # which are the TV's, and go with it.
     grep -rlE -- '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----|^PuTTY-User-Key-File-' "$s" >"$WORK/keys" || true
     while IFS= read -r f; do
         echo "left out ${f#"$s"/}: a private key, which never moves"
@@ -495,16 +607,21 @@ cmd_export() {
     [ ${#PASS} -ge 12 ] ||
         die "a passphrase of 12 characters or more, please: the archive holds the TV's Wi-Fi password and sign-ins"
     (cd "$s" && tar -czf - .) >"$WORK/archive.tar.gz"
-    if ! printf '%s\n' "$PASS" | crypt -in "$WORK/archive.tar.gz" -out "$out.part"; then
-        rm -f "$out.part"
+    PART=$out.part
+    printf '%s\n' "$PASS" | crypt -in "$WORK/archive.tar.gz" -out "$PART" ||
         die "openssl could not encrypt the archive; nothing was written"
+    # Once more, as late as can be: a file, or a link, that appeared there
+    # since would be replaced, and a folder would take the archive inside.
+    if [ -e "$out" ] || [ -L "$out" ]; then
+        die "$out appeared while the archive was made, and export never replaces a file; nothing was written"
     fi
-    mv "$out.part" "$out"
+    mv "$PART" "$out"
+    PART=
     echo "exported $files files to $out:"
     for p in .env private shell/assets/art-owner tools/out; do
         if [ -e "$s/repo/$p" ]; then echo "  $p"; fi
     done
-    if [ -n "$b" ]; then echo "  the backup ${b##*/}"; fi
+    if [ -n "$b" ]; then echo "  the backup ${b##*/}, which holds the TV's own SSH host keys"; fi
     echo "tools/handoff.sh import $out puts them in place on the other PC"
 }
 
@@ -525,7 +642,8 @@ cmd_import() {
         die "$1 does not open with that passphrase, or it is not an export"
     fi
     # Only folders and plain files, under MANIFEST, repo/ and backups/: no
-    # links, devices or paths out of the folder it unpacks into.
+    # links, devices or paths out of the folder it unpacks into. Under repo/,
+    # only what export takes, and nothing of git's anywhere.
     if grep -v '^[-d]' "$WORK/types" | grep -q . || grep -qE ' (->|link to) ' "$WORK/types"; then
         die "$1 holds a link or a device, which an export never does; nothing was placed"
     fi
@@ -533,8 +651,16 @@ cmd_import() {
         case /$name/ in
             */../*) die "$1 holds a path with ..: $name; nothing was placed" ;;
         esac
+        gitless "$name" || die "$1 holds $name, something of git's, which import never places; nothing was placed"
+        r=${name#./repo/}
         case $name in
-            ./ | ./MANIFEST | ./repo/ | ./repo/* | ./backups/ | ./backups/*) ;;
+            ./ | ./MANIFEST | ./backups/ | ./backups/?*) ;;
+            ./repo/ | ./repo/private/ | ./repo/shell/ | ./repo/shell/assets/ | ./repo/shell/assets/art-owner/ | \
+                ./repo/tools/ | ./repo/tools/out/) ;;
+            ./repo/?*)
+                placeable "${r%/}" ||
+                    die "$1 holds $name, which export never takes and import never places; nothing was placed"
+                ;;
             *) die "$1 holds $name, which an export never does; nothing was placed" ;;
         esac
     done <"$WORK/names"
@@ -554,7 +680,13 @@ cmd_import() {
         (cd "$x/repo" && find . -type f) | sed 's|^\./||' | sort >"$WORK/files"
     fi
     while IFS= read -r f; do
-        if [ ! -e "$REPO/$f" ]; then
+        placeable "$f" || die "$1 holds repo/$f, which import never places"
+        if [ -L "$REPO/$f" ]; then
+            mkdir -p "$(dirname "$keep/$f")"
+            cp -p "$x/repo/$f" "$keep/$f"
+            echo "a link is here, which import never writes through: $f"
+            differ=$((differ + 1))
+        elif [ ! -e "$REPO/$f" ]; then
             mkdir -p "$(dirname "$REPO/$f")"
             cp -p "$x/repo/$f" "$REPO/$f"
             placed=$((placed + 1))

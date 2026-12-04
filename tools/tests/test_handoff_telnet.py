@@ -170,8 +170,21 @@ class AddCommandTest(unittest.TestCase):
             self.assertEqual(self.ssh.stat().st_mode & 0o777, 0o700)
             self.assertEqual(self.ak.stat().st_mode & 0o777, 0o600)
 
+    def test_a_key_only_in_lines_commented_out_is_not_there(self):
+        self.ak.write_bytes(('# ' + KEY + '\n  #' + KEY + '\n' + OLD + '\n').encode())
+        done = self.run_on_tv(telnet.add_command(KEY, STAMP))
+        self.assertIn('keys: 4\nKEY-ADDED\n', done.stdout)
+        lines = self.ak.read_text().splitlines()
+        self.assertEqual(lines[-1], KEY)
+        self.assertEqual(lines.count(KEY), 1)
+
     def test_only_what_echo_prints_holds_the_marker(self):
         self.assertNotIn(telnet.MARKER, telnet.add_command(KEY, STAMP))
+
+
+class PrintableTest(unittest.TestCase):
+    def test_drops_what_a_terminal_would_act_on(self):
+        self.assertEqual(telnet.printable('a\r\nb\x1b[2J\tc\x07\x08\x9b\x00d\n'), 'a\nb[2J\tcd\n')
 
 
 @mock.patch.object(telnet, 'GREETING_WAIT', 0.3)
@@ -218,6 +231,15 @@ class AddkeyTest(unittest.TestCase):
         tv.close()
         self.assertEqual(code, 1)
         self.assertIn('syntax error', err)
+
+    def test_prints_what_the_tv_said_without_control_characters(self):
+        tv = FakeTelnetd(reply=lambda line: b'\x1b]0;owned\x07\x1b[2Jsh: oops\x08!\n')
+        code, out, err = self.addkey(tv.port)
+        tv.close()
+        self.assertEqual(code, 1)
+        self.assertIn(']0;owned[2Jsh: oops!', err)
+        for c in '\x1b\x07\x08\r':
+            self.assertNotIn(c, err)
 
     def test_refuses_what_is_not_one_plain_ed25519_key(self):
         port = closed_port()

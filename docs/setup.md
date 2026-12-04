@@ -95,11 +95,16 @@ them:
 
 `tools/handoff.sh export` puts the movable ones in one file, encrypted with
 a passphrase typed twice, and refuses a place inside the repository. It
-leaves out any private key or link it finds. The file holds the TV's Wi-Fi
-password and sign-ins (they are in the backups), so keep it off shared
-folders. `import` checks every file against the archive's list before it
-places any, and never replaces one: a file that differs from the one here
-waits in `tools/out/handoff/` to compare.
+never takes a PC's private key, and leaves out every link it finds where
+the files are (a junction too), saying which; it fails rather than leave
+out a file it cannot read. The file holds the TV's Wi-Fi password and
+sign-ins, and the backup inside it holds the TV's own SSH host keys and
+root's `.ssh` folder, in archives export does not look into, so keep it off
+shared folders. `import` checks every file against the archive's list
+before it places any, places nothing but `.env`, `private/`,
+`shell/assets/art-owner/` and `tools/out/` (never anything of git's), and
+never replaces a file: one that differs from the one here waits in
+`tools/out/handoff/` to compare.
 
 **Both PCs at hand.** Make the new PC's key (section 2), and bring its
 `~/.ssh/lumen_tv.pub` to the old PC. There, with D: a USB stick:
@@ -127,7 +132,10 @@ tools/handoff.sh rekey
 
 It adds this PC's key over Telnet, checks that SSH takes it, and turns
 Telnet off again over SSH. Telnet is a root shell for anyone on the
-network, without a password, so it stays on for those minutes only. Then
+network, without a password, so it stays on for those minutes only. If
+rekey stops for any reason before it finds port 23 closed, Ctrl-C
+included, it says that Telnet may still be on: turn it off in Homebrew
+Channel's settings, or run `rekey` again once SSH takes the key. Then
 bring back what the TV holds (`tools/guard.sh owner pull`, a new
 `tools/backup.sh`, `tools/bench.sh last-good`), and retire the dead PC's
 key once the owner says so:
@@ -138,5 +146,9 @@ tools/handoff.sh forget SHA256:<fingerprint>  # the dead PC's
 ```
 
 `add`, `rekey` and `forget` each keep `authorized_keys` as it was beside it
-on the TV. `forget` never takes this PC's key; a dead PC's Lumen Remote line
-goes with `tools/remote.sh remove`.
+on the TV. This PC's key is the one SSH logs in with, `~/.ssh/lumen_tv`
+(`TV_KEY`): `rekey`, `forget` and `check` refuse when its `.pub` holds
+another key. `forget` never takes this PC's key; a dead PC's Lumen Remote
+line goes with `tools/remote.sh remove`. `add` never takes Lumen Remote's
+key, which only ever gets its own restricted line, and a key that is only in
+a line commented out does not count as there.

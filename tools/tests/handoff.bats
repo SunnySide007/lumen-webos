@@ -38,7 +38,7 @@ setup() {
 
     # check passes while authorized_keys holds this PC's key; run and script
     # run here, with the TV's paths moved under $R, and kill only says what
-    # it would stop.
+    # it would stop. FAKE_SCRIPT_FAILS drops the connection under script.
     cat >"$T/tv.sh" <<'EOF'
 #!/bin/sh
 printf '%s|%s\n' "$1" "${2:-}" >>"$CALLS"
@@ -56,13 +56,21 @@ case $1 in
         fi
         ;;
     run) sh -c "$(printf '%s\n' "$2" | on_tv)" ;;
-    script) on_tv <"$2" >"$T/script.sh" && sh "$T/script.sh" </dev/null ;;
+    script)
+        if [ -n "${FAKE_SCRIPT_FAILS:-}" ]; then
+            echo "Connection to 192.0.2.7 closed by remote host." >&2
+            exit 255
+        fi
+        on_tv <"$2" >"$T/script.sh" && sh "$T/script.sh" </dev/null
+        ;;
     *) exit 3 ;;
 esac
 EOF
     # Python's version checks pass. Telnet answers while $T/telnet says open
-    # and the flag that turns it off is not there; SSH while $T/ssh says open.
-    # addkey adds the key's line as telnet.py does, or FAKE_ADDKEY_ADDS's.
+    # and the flag that turns it off is not there (or FAKE_TELNET_STAYS says
+    # it answers anyway); SSH while $T/ssh says open. addkey adds the key's
+    # line as telnet.py does, or FAKE_ADDKEY_ADDS's, then sends handoff.sh
+    # FAKE_ADDKEY_SIGNAL if set, as a Ctrl-C would.
     cat >"$T/bin/python" <<'EOF'
 #!/bin/sh
 [ "$1" = -I ] && shift
@@ -75,7 +83,8 @@ ak=$R/home/root/.ssh/authorized_keys
 case $2 in
     probe)
         if [ "${4:-23}" = 23 ]; then
-            [ "$(cat "$T/telnet")" = open ] && [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
+            [ "$(cat "$T/telnet")" = open ] &&
+                { [ -n "${FAKE_TELNET_STAYS:-}" ] || [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]; }
         else
             [ "$(cat "$T/ssh")" = open ]
         fi
@@ -88,15 +97,21 @@ case $2 in
         cp -p "$ak" "$ak.before-rekey-$5"
         printf '\n%s\n' "$(cat "${FAKE_ADDKEY_ADDS:-$4}")" >>"$ak"
         echo "the TV says keys: $(grep -c . "$ak")"
+        if [ -n "${FAKE_ADDKEY_SIGNAL:-}" ]; then
+            kill -s "$FAKE_ADDKEY_SIGNAL" "$PPID"
+        fi
         ;;
     *) exit 2 ;;
 esac
 EOF
     printf '#!/bin/sh\n[ -z "${FAKE_DOCKER_DOWN:-}" ]\n' >"$T/bin/docker"
-    chmod +x "$T/tv.sh" "$T/bin/python" "$T/bin/docker"
-    export T R CALLS ME_PUB="$K/me.pub" HOME="$T/home" PYTHON="$T/bin/python"
+    # rekey's waits for port 23 to close take no time here.
+    printf '#!/bin/sh\nexit 0\n' >"$T/bin/sleep"
+    chmod +x "$T/tv.sh" "$T/bin/python" "$T/bin/docker" "$T/bin/sleep"
+    REAL_TAR=$(command -v tar)
+    export T R CALLS ME_PUB="$K/me.pub" HOME="$T/home" PYTHON="$T/bin/python" REAL_TAR
     export LUMEN_TV_SH="$T/tv.sh" LUMEN_HANDOFF_REPO="$REPO" LUMEN_BACKUP_DIR="$T/backups"
-    unset LUMEN_ENV_FILE LUMEN_HANDOFF_PASS
+    unset LUMEN_ENV_FILE LUMEN_HANDOFF_PASS LUMEN_REMOTE_KEYDIR
 }
 
 handoff() {
@@ -133,6 +148,43 @@ seal() {
         openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt -pass env:LUMEN_HANDOFF_PASS -out "$2"
 }
 
+# unseal FILE DIR: an export, opened into DIR.
+unseal() {
+    mkdir -p "$2"
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass env:LUMEN_HANDOFF_PASS -in "$1" |
+        tar -xzf - -C "$2"
+}
+
+# fake_tar deref|unread: a tar in front of the real one. deref copies what
+# a link points to, as Git Bash's tar -x does with every link it unpacks.
+# unread copies what it can of export's list, then fails as tar does on a
+# file it cannot open (the tests run as root in the container, whom no file
+# mode stops).
+fake_tar() {
+    case $1 in
+        deref) printf '#!/bin/sh\nexec "$REAL_TAR" -h "$@"\n' >"$T/bin/tar" ;;
+        unread)
+            cat >"$T/bin/tar" <<'EOF'
+#!/bin/sh
+case " $* " in
+    *" --no-recursion "*)
+        "$REAL_TAR" "$@"
+        echo "tar: private/guard/owner.txt: Cannot open: Permission denied" >&2
+        exit 2
+        ;;
+esac
+exec "$REAL_TAR" "$@"
+EOF
+            ;;
+    esac
+    chmod +x "$T/bin/tar"
+}
+
+# no_temp: add.sh and forget.sh left no copy of their own behind.
+no_temp() {
+    [ -z "$(find "$R/home/root/.ssh" -name 'authorized_keys.lumen-new.*')" ]
+}
+
 @test "an unknown command fails with usage and runs nothing" {
     handoff frobnicate
     [ "$status" -eq 1 ]
@@ -142,12 +194,15 @@ seal() {
 }
 
 @test "keys lists each key by fingerprint, and marks this PC's and Lumen Remote's" {
-    printf '%s\n%s\n%s\n' "$OLD" "$REMOTE" "$ME" >"$AK"
+    printf '%s\n%s\n%s\n  # %s\n' "$OLD" "$REMOTE" "$ME" "$NEW" >"$AK"
     handoff keys
     [ "$status" -eq 0 ]
     [ "${lines[1]}" = "  line 1   $(fp "$K/old.pub")  ed25519  lumen-tv-old" ]
     [ "${lines[2]}" = "  line 2   $(fp "$K/remote.pub")  ed25519  lumen-remote   <- Lumen Remote (tools/remote.sh remove takes it out)" ]
     [ "${lines[3]}" = "  line 3   $(fp "$K/me.pub")  ed25519  lumen-tv-me   <- this PC" ]
+    # A line commented out holds no key.
+    [ "${#lines[@]}" -eq 5 ]
+    [[ "$output" != *lumen-tv-new* ]]
 }
 
 @test "forget takes out a dead PC's key, and keeps every other line and the file as it was" {
@@ -195,6 +250,41 @@ seal() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"the key of the PC running this is not in"* ]]
     [ "$(cat "$AK")" = "$before" ]
+    # Nor when it is there only in a line commented out.
+    printf '%s\n# %s\n' "$OLD" "$ME" >"$AK"
+    before=$(cat "$AK")
+    handoff forget "$(fp "$K/old.pub")"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the key of the PC running this is not in"* ]]
+    [ "$(cat "$AK")" = "$before" ]
+    no_copies
+    no_temp
+}
+
+@test "forget, rekey, keys and check go by the key SSH logs in with, not a .pub that holds another" {
+    cp "$K/me" "$T/mixed"
+    cp "$K/old.pub" "$T/mixed.pub"
+    printf 'TV_HOST=192.0.2.7\nTV_KEY=%s\n' "$T/mixed" >"$REPO/.env"
+    printf '%s\n%s\n' "$OLD" "$ME" >"$AK"
+    before=$(cat "$AK")
+    # The key SSH uses is me's: the .pub would let forget take it out.
+    handoff forget "$(fp "$K/me.pub")"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$T/mixed.pub holds another key than $T/mixed, the one SSH logs in with"* ]]
+    echo open >"$T/telnet"
+    handoff rekey
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$T/mixed.pub holds another key"* ]]
+    handoff check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"  missing  this PC's TV key: $T/mixed.pub holds another key"* ]]
+    handoff keys
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no key is marked as this PC's"* ]]
+    [[ "$output" != *"<- this PC"* ]]
+    [ "$(cat "$AK")" = "$before" ]
+    never '^script|'
+    never addkey
     no_copies
 }
 
@@ -234,6 +324,50 @@ seal() {
     [ ! -s "$CALLS" ]
 }
 
+@test "add refuses Lumen Remote's key, by its comment or as this PC's, and so does add.sh" {
+    printf '%s\n' "$ME" >"$AK"
+    handoff add "$K/remote.pub"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is Lumen Remote's key (its comment says so)"* ]]
+    mkdir -p "$T/home/.lumen/remote"
+    cp "$K/remote" "$T/home/.lumen/remote/id_ed25519"
+    cp "$K/remote.pub" "$T/home/.lumen/remote/id_ed25519.pub"
+    sed 's/ lumen-remote$/ phone/' "$K/remote.pub" >"$T/renamed.pub"
+    handoff add "$T/renamed.pub"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is this PC's Lumen Remote key, $T/home/.lumen/remote/id_ed25519.pub"* ]]
+    [ ! -s "$CALLS" ]
+    # add.sh checks again on the TV.
+    sed -e 's|@STAMP@|20261204T000000Z|' -e "s|@LINE@|$(cat "$K/remote.pub")|" \
+        "$BATS_TEST_DIRNAME/../handoff/add.sh" >"$T/add.sh"
+    run "$T/tv.sh" script "$T/add.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"that is Lumen Remote's key"* ]]
+    [ "$(cat "$AK")" = "$ME" ]
+    no_copies
+}
+
+@test "add counts a key that is only in lines commented out as not there" {
+    printf '%s\n# %s\n  #%s\n' "$ME" "$NEW" "$NEW" >"$AK"
+    handoff add "$K/new.pub"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"added the key"* ]]
+    [ "$(cat "$AK")" = "$(printf '%s\n# %s\n  #%s\n%s' "$ME" "$NEW" "$NEW" "$NEW")" ]
+}
+
+@test "add and forget change the file through copies of their own, and leave none behind" {
+    printf '%s\n%s\n' "$ME" "$OLD" >"$AK"
+    # profiles/remote's scripts use this name; add and forget never touch it.
+    echo "Lumen Remote's, half done" >"$AK.lumen-new"
+    handoff add "$K/new.pub"
+    [ "$status" -eq 0 ]
+    handoff forget "$(fp "$K/old.pub")"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$AK")" = "$(printf '%s\n%s' "$ME" "$NEW")" ]
+    [ "$(cat "$AK.lumen-new")" = "Lumen Remote's, half done" ]
+    no_temp
+}
+
 @test "rekey does nothing when the TV takes this PC's key and Telnet is off" {
     printf '%s\n' "$ME" >"$AK"
     handoff rekey
@@ -253,6 +387,7 @@ seal() {
     [[ "$output" == *"would kill 4242"* ]]
     [[ "$output" != *"would kill 1"* ]]
     [[ "$output" == *"Telnet is off"* ]]
+    [[ "$output" != *"may still be on"* ]]
     never addkey
 }
 
@@ -279,8 +414,9 @@ seal() {
     echo open >"$T/telnet"
     handoff rekey
     [ "$status" -eq 0 ]
-    grep -qF "/telnet.py addkey 192.0.2.7 $K/me.pub " "$CALLS"
-    grep -qE ' addkey .* [0-9]{8}T[0-9]{6}Z$' "$CALLS"
+    # What goes is the .pub's line, once checked against the private key.
+    grep -qE '/telnet\.py addkey 192\.0\.2\.7 [^ ]*/this-pc\.pub [0-9]{8}T[0-9]{6}Z$' "$CALLS"
+    [[ "$output" != *"may still be on"* ]]
     [ "$(cat "$AK")" = "$(printf '%s\n\n%s' "$OLD" "$ME")" ]
     [ "$(cat "$R"/home/root/.ssh/authorized_keys.before-rekey-*)" = "$OLD" ]
     [[ "$output" == *"Telnet answers at 192.0.2.7; adding this PC's key, $(fp "$K/me.pub")"* ]]
@@ -290,13 +426,13 @@ seal() {
     [[ "$output" == *"Telnet is off"* ]]
 }
 
-@test "rekey says Telnet is still on when the key does not go in" {
+@test "rekey says Telnet may still be on when the key does not go in" {
     printf '%s\n' "$OLD" >"$AK"
     echo open >"$T/telnet"
     FAKE_ADDKEY_FAILS=1 handoff rekey
     [ "$status" -eq 1 ]
     [[ "$output" == *"did not confirm"* ]]
-    [[ "$output" == *"Telnet is still on"* ]]
+    [[ "$output" == *"Telnet may still be on"* ]]
     [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
 }
 
@@ -306,8 +442,49 @@ seal() {
     FAKE_ADDKEY_ADDS="$K/new.pub" handoff rekey
     [ "$status" -eq 1 ]
     [[ "$output" == *"SSH still refuses it"* ]]
-    [[ "$output" == *"Telnet is still on"* ]]
+    [[ "$output" == *"Telnet may still be on"* ]]
     [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
+}
+
+@test "rekey says Telnet may still be on when turning it off over SSH fails" {
+    printf '%s\n' "$OLD" >"$AK"
+    echo open >"$T/telnet"
+    FAKE_SCRIPT_FAILS=1 handoff rekey
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the TV takes this PC's key; authorized_keys as it was"* ]]
+    [[ "$output" == *"could not turn Telnet off over SSH"* ]]
+    [[ "$output" == *"Telnet may still be on"* ]]
+    [[ "$output" != *"Telnet is off"* ]]
+    [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
+}
+
+@test "rekey says Telnet may still be on when port 23 still answers after five tries" {
+    printf '%s\n' "$ME" >"$AK"
+    echo open >"$T/telnet"
+    FAKE_TELNET_STAYS=1 handoff rekey
+    [ "$status" -eq 1 ]
+    [ -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
+    [[ "$output" == *"Telnet still answers on 192.0.2.7 port 23"* ]]
+    [[ "$output" == *"Telnet may still be on"* ]]
+    [[ "$output" != *"Telnet is off"* ]]
+    # The probe that found it on, then five.
+    [ "$(grep -c ' probe 192\.0\.2\.7$' "$CALLS")" = 6 ]
+}
+
+@test "rekey says Telnet may still be on when it is stopped after the key went in" {
+    printf '%s\n' "$OLD" >"$AK"
+    echo open >"$T/telnet"
+    FAKE_ADDKEY_SIGNAL=INT handoff rekey
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the TV says keys: 2"* ]]
+    [[ "$output" == *"Telnet may still be on"* ]]
+    [ "$(grep -c '^check|' "$CALLS")" = 1 ]
+    [ ! -e "$R/var/luna/preferences/webosbrew_telnet_disabled" ]
+    printf '%s\n' "$OLD" >"$AK"
+    FAKE_ADDKEY_SIGNAL=TERM handoff rekey
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Telnet may still be on"* ]]
+    [ "$(grep -c '^check|' "$CALLS")" = 2 ]
 }
 
 @test "export and import carry the files outside git and the newest backup" {
@@ -355,6 +532,68 @@ seal() {
     [ ! -e "$T/other/private/link" ]
 }
 
+@test "export leaves out the links where the files are, though tar would copy what they point to" {
+    pieces "$REPO"
+    mkdir -p "$T/elsewhere" "$T/backups/20261201T000000Z"
+    echo "not Lumen's" >"$T/elsewhere/notes.txt"
+    echo newest >"$T/backups/20261201T000000Z/settings.txt"
+    ln -s "$T/elsewhere" "$REPO/tools/out/elsewhere"
+    ln -s "$T/elsewhere/notes.txt" "$REPO/private/notes.txt"
+    ln -s "$T/nowhere" "$REPO/private/dangling"
+    ln -s "$T/elsewhere" "$T/backups/20261201T000000Z/elsewhere"
+    fake_tar deref
+    export LUMEN_HANDOFF_PASS='correct horse battery'
+    handoff export "$T/lumen.handoff"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"left out repo/tools/out/elsewhere: a link"* ]]
+    [[ "$output" == *"left out repo/private/notes.txt: a link"* ]]
+    [[ "$output" == *"left out repo/private/dangling: a link"* ]]
+    [[ "$output" == *"left out backups/20261201T000000Z/elsewhere: a link"* ]]
+    [[ "$output" == *"exported 5 files"* ]]
+    unseal "$T/lumen.handoff" "$T/open"
+    [ -z "$(grep -rl "not Lumen's" "$T/open")" ]
+    [ ! -e "$T/open/repo/tools/out/elsewhere" ]
+    [ ! -e "$T/open/repo/private/notes.txt" ]
+    [ "$(cat "$T/open/backups/20261201T000000Z/settings.txt")" = newest ]
+}
+
+@test "export fails when a file cannot be read, and writes nothing" {
+    pieces "$REPO"
+    fake_tar unread
+    export LUMEN_HANDOFF_PASS='correct horse battery'
+    handoff export "$T/lumen.handoff"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Cannot open: Permission denied"* ]]
+    [[ "$output" == *"could not read every file under $REPO"* ]]
+    [[ "$output" != *exported* ]]
+    [ ! -e "$T/lumen.handoff" ]
+    [ ! -e "$T/lumen.handoff.part" ]
+}
+
+@test "export checks again, just before the archive goes in place, that nothing took the place" {
+    pieces "$REPO"
+    # An openssl that, once it has written the archive, puts a link where
+    # the archive goes.
+    real=$(command -v openssl)
+    cat >"$T/bin/openssl" <<EOF
+#!/bin/sh
+"$real" "\$@" || exit
+prev=
+for a in "\$@"; do
+    if [ "\$prev" = -out ]; then ln -s "$T/nowhere" "\${a%.part}"; fi
+    prev=\$a
+done
+EOF
+    chmod +x "$T/bin/openssl"
+    export LUMEN_HANDOFF_PASS='correct horse battery'
+    handoff export "$T/lumen.handoff"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"appeared while the archive was made"* ]]
+    [ -L "$T/lumen.handoff" ]
+    [ ! -e "$T/nowhere" ]
+    [ ! -e "$T/lumen.handoff.part" ]
+}
+
 @test "export refuses a file inside the repository, one that is there already, and a short passphrase" {
     export LUMEN_HANDOFF_PASS='correct horse battery'
     handoff export "$REPO/lumen.handoff"
@@ -369,9 +608,24 @@ seal() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"there already"* ]]
     [ "$(cat "$T/there")" = keep ]
+    # A link that points nowhere is there too, and so is a .part.
+    ln -s "$T/nowhere" "$T/dangling"
+    handoff export "$T/dangling"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"there already"* ]]
+    [ ! -e "$T/nowhere" ]
+    echo keep >"$T/half.part"
+    handoff export "$T/half"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"never writes through a file it did not make"* ]]
+    [ "$(cat "$T/half.part")" = keep ]
+    [ ! -e "$T/half" ]
     LUMEN_HANDOFF_PASS=short handoff export "$T/lumen.handoff"
     [ "$status" -eq 1 ]
     [[ "$output" == *"12 characters or more"* ]]
+    LUMEN_HANDOFF_PASS="$(printf 'correct horse\nbattery staple')" handoff export "$T/lumen.handoff"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"holds a line break"* ]]
     [ ! -e "$T/lumen.handoff" ]
 }
 
@@ -420,6 +674,23 @@ seal() {
     LUMEN_HANDOFF_REPO="$T/other" handoff import "$T/dots.handoff"
     [ "$status" -eq 1 ]
     [[ "$output" == *"holds a path with .."* ]]
+    [ -z "$(ls -A "$T/other")" ]
+}
+
+@test "import places only what export takes, and nothing of git's in any letter case" {
+    export LUMEN_HANDOFF_PASS='correct horse battery'
+    mkdir "$T/other"
+    for bad in .git/hooks/pre-push .githooks/pre-push .GIT/config Makefile shell/src/main.rs \
+        private/.git/config private/.Git/hooks/pre-commit tools/out/x/.git./config private/GIT~1/config; do
+        rm -rf "$T/bad"
+        mkdir -p "$T/bad/repo/$(dirname "$bad")"
+        echo "#!/bin/sh" >"$T/bad/repo/$bad"
+        (cd "$T/bad" && sha256sum "./repo/$bad") >"$T/bad/MANIFEST"
+        seal "$T/bad" "$T/bad.handoff"
+        LUMEN_HANDOFF_REPO="$T/other" handoff import "$T/bad.handoff"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"import never places; nothing was placed"* ]]
+    done
     [ -z "$(ls -A "$T/other")" ]
 }
 
