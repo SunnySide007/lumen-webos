@@ -8,10 +8,22 @@ pub const USAGE: &str = "\
 usage: lumen-remote --listen ADDR:PORT --allow NET/BITS [--allow ...] --name HOST [--name ...]
                     [--cert FILE] [--key FILE] [--web DIR] [--ctl FILE] [--ctl-arg ARG ...]
                     [--user UID:GID] [--jail DIR] [--log FILE] [--no-drop]
+       lumen-remote start
+       lumen-remote stop
 
 Serves Lumen Remote's web front-end and its WebSocket over HTTPS on one
 IPv4 port, to paired devices only, in front of `lumen-ctl serve --link web`,
 which it starts as its child before it drops root.
+
+start      as root, on the TV (profiles/remote/web-start.sh runs it): checks
+           /var/lib/lumen/remote/web.conf and the TV, rejects tcp 8443 from
+           outside the home network with an INPUT rule, then starts the
+           server from web.conf in a session of its own, and returns once it
+           listens. It refuses while /var/luna/preferences/lumen_disable
+           exists
+stop       as root: stops every server (SIGTERM, then SIGKILL after 5 s) and
+           takes out every REJECT on tcp 8443. profiles/remote/web-stop.sh
+           runs it, then does the same in sh
 
 --listen   the address and port, e.g. 192.168.86.20:8443 (IPv4 only)
 --allow    the home network: connections from elsewhere are closed unread
@@ -108,10 +120,24 @@ pub struct Args {
 
 pub enum Parsed {
     Run(Box<Args>),
+    /// `lumen-remote start`, which web-start.sh runs.
+    Start,
+    /// `lumen-remote stop`, which web-stop.sh runs.
+    Stop,
     Help,
 }
 
 pub fn parse(argv: &[String]) -> Result<Parsed, String> {
+    if let Some(word @ ("start" | "stop")) = argv.first().map(String::as_str) {
+        if argv.len() > 1 {
+            return Err(format!("{word} takes no argument"));
+        }
+        return Ok(if word == "start" {
+            Parsed::Start
+        } else {
+            Parsed::Stop
+        });
+    }
     let (mut listen, mut allow, mut names) = (None, Vec::new(), Vec::new());
     let path = |name: &str| PathBuf::from(format!("{DIR}/{name}"));
     let mut a = Args {
@@ -189,8 +215,25 @@ mod tests {
         let v: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();
         match parse(&v)? {
             Parsed::Run(a) => Ok(*a),
+            Parsed::Start => Err("start".to_owned()),
+            Parsed::Stop => Err("stop".to_owned()),
             Parsed::Help => Err("help".to_owned()),
         }
+    }
+
+    #[test]
+    fn start_and_stop_take_no_argument() {
+        let v = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(matches!(parse(&v(&["start"])), Ok(Parsed::Start)));
+        assert!(matches!(parse(&v(&["stop"])), Ok(Parsed::Stop)));
+        assert_eq!(
+            parse(&v(&["start", "--listen", "1.2.3.4:5"])).err(),
+            Some("start takes no argument".to_owned())
+        );
+        assert!(parse(&v(&["stop", "now"])).is_err());
+        // Only as the first word: a server's flags are not subcommands.
+        assert!(parse(&v(&["--listen", "start"])).is_err());
+        assert!(parse(&v(&["restart"])).is_err());
     }
 
     #[test]

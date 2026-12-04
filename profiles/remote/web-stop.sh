@@ -4,12 +4,40 @@
 #
 #   tools/remote.sh web stop    (which runs this with tools/tv.sh script)
 #
-# Its lumen-ctl ends with it, as its link closes. Paired phones stay paired
-# (devices.json); they reach nothing until lumen-remote runs again. Safe to
-# run twice. busybox sh.
+# It asks `lumen-remote stop` first, time-boxed, when the binary is there.
+# Then, whatever that did, it does the same itself: SIGTERM to every
+# lumen-remote server, SIGKILL after 5 s, and every REJECT on tcp 8443 out.
+# So it is enough alone with a binary that is broken, hangs or is gone,
+# and it can be run by hand from Homebrew Channel's failsafe telnet
+# (decision 14). Its lumen-ctl ends with it, as its link closes. Paired
+# phones stay paired (devices.json); they reach nothing until lumen-remote
+# runs again. Safe to run twice. busybox sh.
 
 DIR=/var/lib/lumen/remote
+BIN=$DIR/lumen-remote
 PORT=8443
+
+# The binary's stop, at most 20 s: busybox before 1.30 takes `timeout -t
+# SECONDS`, later ones `timeout SECONDS`. Without a timeout command it is
+# not asked, since a hang would hold the undo.
+binary_stop() {
+    if [ ! -x $BIN ]; then
+        echo "web-stop: no $BIN; web-stop.sh does it alone"
+        return 0
+    fi
+    if timeout -t 1 true 2>/dev/null; then
+        set -- timeout -t 20
+    elif timeout 1 true 2>/dev/null; then
+        set -- timeout 20
+    else
+        echo "web-stop: no timeout command, so lumen-remote stop is not asked; web-stop.sh does it alone"
+        return 0
+    fi
+    "$@" $BIN stop </dev/null ||
+        echo "web-stop: lumen-remote stop failed (status $?); web-stop.sh does it"
+}
+
+binary_stop
 
 pids() {
     for p in /proc/[0-9]*; do

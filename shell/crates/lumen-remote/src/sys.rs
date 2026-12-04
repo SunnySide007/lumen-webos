@@ -12,13 +12,17 @@
 //! * TCP keepalive, so a phone that walked away frees its connection;
 //! * `getauxval` for the TV build, whose glibc 2.12 lacks it; ring asks it
 //!   for the CPU's features. The auxiliary vector is read before the
-//!   `chroot`, since `/proc` is gone after it.
+//!   `chroot`, since `/proc` is gone after it;
+//! * for `lumen-remote start` and `stop` (`manage`): `setsid` for the
+//!   server they start, and `kill` for the servers they stop.
 
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -152,6 +156,36 @@ pub fn stop_signal() -> Option<&'static str> {
     }
 }
 
+/// SIGTERM, or SIGKILL when `hard`, to one process.
+pub fn kill(pid: u32, hard: bool) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?;
+    if pid <= 1 {
+        return Err(io::Error::other("refusing pid 0 or 1"));
+    }
+    let signal = if hard { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: kill takes two integers and touches no memory; a pid above 1
+    // names one process, never a group or every process.
+    if unsafe { libc::kill(pid, signal) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Makes the program `command` starts the leader of a session of its own,
+/// with no terminal, so it outlives the SSH session that started it.
+pub fn new_session(command: &mut Command) {
+    // SAFETY: the closure runs in the child between fork and exec, and calls
+    // only setsid, which is async-signal-safe and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Keepalive after 60 s of silence, every 20 s, three times: a phone gone
 /// from the network frees its connection within two minutes.
 pub fn keepalive(fd: RawFd) {
@@ -230,5 +264,12 @@ mod tests {
             .collect();
         assert_eq!(find_aux(&auxv, 16, 4), 0x1F_B8D7);
         assert_eq!(find_aux(&auxv, 51, 4), 0);
+    }
+
+    #[test]
+    fn never_signals_init_or_a_group() {
+        assert!(kill(0, false).is_err());
+        assert!(kill(1, true).is_err());
+        assert!(kill(u32::MAX, false).is_err());
     }
 }

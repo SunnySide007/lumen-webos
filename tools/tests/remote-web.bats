@@ -1,7 +1,10 @@
 #!/usr/bin/env bats
 # tools/remote.sh web and profiles/remote/web-*.sh (R4) against a fake
 # tools/tv.sh that keeps the TV's files in this test's folder, a fake
-# tools/dev.sh, and fake iptables, netstat and setsid. Nothing reaches a TV.
+# tools/dev.sh whose lumen-remote is a script, and a fake iptables. Nothing
+# reaches a TV. What `lumen-remote start` and `stop` do themselves is
+# tested in Rust, against a fake TV (shell/crates/lumen-remote/src/manage/
+# tests.rs); here are the doors around them.
 
 setup() {
     T="$BATS_TEST_TMPDIR"
@@ -12,13 +15,14 @@ setup() {
     echo "root:x:0:0:root:/home/root:/bin/sh" >"$R/etc/passwd"
     echo "root:x:0:" >"$R/etc/group"
 
-    # As in remote.bats: /var/lib/ and /etc/ moved under $R, root's uid the
-    # test's own.
+    # As in remote.bats: /var/lib/, /var/luna/ and /etc/ moved under $R,
+    # root's uid the test's own.
     cat >"$T/tv.sh" <<'EOF'
 #!/bin/sh
 printf '%s|%s\n' "$1" "$2" >>"$CALLS"
 on_tv() {
     sed -e "s|\([^\"]\)/var/lib/|\1$R/var/lib/|g" -e "s|^/var/lib/|$R/var/lib/|" \
+        -e "s|/var/luna/|$R/var/luna/|g" \
         -e "s|/etc/passwd|$R/etc/passwd|g" -e "s|/etc/group|$R/etc/group|g" \
         -e 's/"\$3" != 0/"$3" != '"$(id -u)"'/' -e "s/chown -R 0:0/chown -R $(id -u):$(id -g)/"
 }
@@ -28,20 +32,49 @@ case $1 in
     *) exit 3 ;;
 esac
 EOF
+    # lumen-remote: a script that says what the real one would, and for
+    # stop does it to this fake TV (FAKE_BIN=fails: a binary that crashes).
+    cat >"$T/lumen-remote" <<'EOF'
+#!/bin/sh
+echo "bin|$*" >>"$CALLS"
+echo "parent|$(tr '\0' ' ' <"/proc/$PPID/cmdline")" >>"$CALLS"
+if [ "${FAKE_BIN:-}" = fails ]; then
+    echo "Illegal instruction" >&2
+    exit 132
+fi
+case $1 in
+    start)
+        echo "lumen-remote start: lumen-remote runs (pid 4242), at https://192.168.86.20:8443"
+        exit "${FAKE_START_STATUS:-0}"
+        ;;
+    stop)
+        pkill -f "^$D/lumen-remote 300\$" || true
+        i=0
+        while pgrep -f "^$D/lumen-remote 300\$" >/dev/null && [ $i -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        [ ! -f "$T/rules" ] || sed -i '/^REJECT .*tcp dpt:8443\( \|$\)/d' "$T/rules"
+        echo "lumen-remote stop: lumen-remote stopped"
+        echo "lumen-remote stop: no 8443 rule"
+        ;;
+    *) exit 2 ;;
+esac
+EOF
     # make ctl web "builds" both binaries.
     cat >"$T/dev.sh" <<'EOF'
 #!/bin/sh
 echo "dev|$*" >>"$CALLS"
 printf 'lumen-ctl build\n' >"$LUMEN_CTL_BIN"
-printf 'lumen-remote build\n' >"$LUMEN_WEB_BIN"
+cp "$T/lumen-remote" "$LUMEN_WEB_BIN"
 EOF
-    # The INPUT chain as lines in a file, listed as iptables -L -n lists it.
+    # The INPUT chain as lines in a file, listed as iptables -L -n lists it;
+    # the scripts take rules out by their number.
     cat >"$T/bin/iptables" <<'EOF'
 #!/bin/sh
 echo "iptables $*" >>"$CALLS"
 f=$T/rules
 touch "$f"
-[ -z "${FAKE_NO_RULES:-}" ] || { [ "$1" != -I ] || exit 1; }
 case $1 in
     -L)
         n=0
@@ -53,61 +86,29 @@ case $1 in
             esac
         done <"$f"
         ;;
-    -I)
-        port='' net=''
-        while [ $# -gt 0 ]; do
-            case $1 in --dport) port=$2 ;; -s) net=$2 ;; esac
-            shift
-        done
-        { echo "REJECT     tcp  --  !$net  0.0.0.0/0  tcp dpt:$port reject-with icmp-port-unreachable"; cat "$f"; } >"$f.new"
-        mv "$f.new" "$f"
-        ;;
     -D)
-        if [ $# -eq 3 ]; then
-            sed -i "${3}d" "$f"
-        else
-            # By its spec: the first rule on that port from outside that net.
-            port='' net=''
-            while [ $# -gt 0 ]; do
-                case $1 in --dport) port=$2 ;; -s) net=$2 ;; esac
-                shift
-            done
-            n=$(grep -n -- "!$net .*dpt:$port " "$f" | head -n 1 | cut -d: -f1)
-            [ -n "$n" ] || exit 1
-            sed -i "${n}d" "$f"
-        fi
+        [ $# -eq 3 ] || exit 2
+        sed -i "${3}d" "$f"
         ;;
     *) exit 2 ;;
 esac
 EOF
-    cat >"$T/bin/netstat" <<'EOF'
-#!/bin/sh
-[ -z "${FAKE_LISTEN:-}" ] || echo "tcp 0 0 0.0.0.0:8443 0.0.0.0:* LISTEN"
-EOF
-    # lumen-remote, played by sleep under its name, or failing to start.
-    cat >"$T/bin/setsid" <<'EOF'
-#!/bin/bash
-echo "setsid $*" >>"$CALLS"
-if [ -n "${FAKE_START_FAILS:-}" ]; then
-    echo "lumen-remote: 0.0.0.0:8443: Address in use"
-    exit 1
-fi
-echo "lumen-remote: listening on $3"
-exec -a "$1" sleep 300
-EOF
-    chmod +x "$T/tv.sh" "$T/dev.sh" "$T/bin/"*
+    chmod +x "$T/tv.sh" "$T/dev.sh" "$T/lumen-remote" "$T/bin/"*
     printf 'IP:192.168.86.20\nDNS:lumen-tv.lan\n' >"$T/ca/names"
     echo "the TV's certificate" >"$T/ca/server.crt"
     echo "the TV's key" >"$T/ca/server.key"
     mkdir -p "$T/ui/assets"
     echo "<!doctype html>" >"$T/ui/index.html"
     echo "app" >"$T/ui/assets/app-1a2b.js"
-    export T R CALLS
+    D="$R/var/lib/lumen/remote"
+    export T R D CALLS
     export LUMEN_TV_SH="$T/tv.sh" LUMEN_DEV_SH="$T/dev.sh" LUMEN_CTL_BIN="$T/dist/lumen-ctl"
     export LUMEN_WEB_BIN="$T/dist/lumen-remote" LUMEN_UI_DIST="$T/ui" LUMEN_CA_DIR="$T/ca"
     export LUMEN_REMOTE_OUT="$T/out" LUMEN_REMOTE_KEYDIR="$T/pc/.lumen/remote"
     REMOTE="$BATS_TEST_DIRNAME/../remote.sh"
-    D="$R/var/lib/lumen/remote"
+    PROFILE="$BATS_TEST_DIRNAME/../../profiles/remote"
+    ACCEPT="ACCEPT     tcp  --  192.168.86.5  0.0.0.0/0  tcp dpt:8443"
+    OTHER_PORT="REJECT     tcp  --  0.0.0.0/0  0.0.0.0/0  tcp dpt:11111 reject-with icmp-port-unreachable"
 }
 
 teardown() {
@@ -116,6 +117,27 @@ teardown() {
 
 remote() {
     PATH="$T/bin:$PATH" run "$REMOTE" "$@"
+}
+
+# The REJECT lumen-remote start puts in, for a network.
+reject() {
+    echo "REJECT     tcp  --  !$1  0.0.0.0/0  tcp dpt:8443 reject-with icmp-port-unreachable"
+}
+
+# A server as lumen-remote start leaves one, played by sleep under its
+# name, so the scripts find it by its command line.
+serve() {
+    bash -c 'exec -a "$0" sleep 300' "$D/lumen-remote" </dev/null >/dev/null 2>&1 3>&- &
+    i=0
+    until pgrep -f "^$D/lumen-remote 300\$" >/dev/null; do
+        [ $i -lt 50 ] || return 1
+        sleep 0.1
+        i=$((i + 1))
+    done
+}
+
+serving() {
+    pgrep -f "^$D/lumen-remote " >/dev/null
 }
 
 # What tools/remote.sh install leaves, enough for web install.
@@ -178,6 +200,7 @@ web_installed() {
     cmp "$T/ui/assets/app-1a2b.js" "$D/web/assets/app-1a2b.js"
     [ "$(stat -c %a "$D/web/index.html")" = 644 ]
     [ ! -e "$D/web.tar" ] && [ ! -e "$D/web.new" ] && [ ! -e "$D/web.old" ]
+    [ "$(head -n 1 "$D/web.conf")" = "# Written by tools/remote.sh web install; lumen-remote start reads it." ]
     [ "$(grep -v '^#' "$D/web.conf")" = "listen 192.168.86.20:8443
 allow 192.168.86.0/24
 name 192.168.86.20
@@ -197,117 +220,149 @@ name lumen-tv.lan" ]
     [ -f "$D/web/assets/app-3c4d.js" ]
 }
 
-@test "web start refuses when uid or gid 61101 is someone's, and starts nothing" {
+@test "web start checks the kill switch in sh, and runs nothing" {
     web_installed
-    echo "app:x:61101:61101::/home/app:/bin/false" >>"$R/etc/passwd"
+    mkdir -p "$R/var/luna/preferences"
+    touch "$R/var/luna/preferences/lumen_disable"
     remote web start
     [ "$status" -eq 1 ]
-    [[ "$output" == *"uid 61101"* ]]
-    sed -i '$d' "$R/etc/passwd"
-    echo "app:x:61101:" >>"$R/etc/group"
-    remote web start
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"gid 61101"* ]]
-    [ -z "$(grep '^setsid\|^iptables -I' "$CALLS")" ]
-}
-
-@test "web start refuses when something listens on 8443" {
-    web_installed
-    FAKE_LISTEN=1 remote web start
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"listens on tcp 8443"* ]]
-    [ -z "$(grep '^setsid\|^iptables -I' "$CALLS")" ]
+    [[ "$output" == *"web-start: $R/var/luna/preferences/lumen_disable exists; nothing done"* ]]
+    ! grep -q '^bin|' "$CALLS"
+    ! grep -q '^iptables' "$CALLS"
 }
 
 @test "web start needs web install" {
     installed
     remote web start
     [ "$status" -eq 1 ]
-    [[ "$output" == *"web install first"* ]]
+    [[ "$output" == *"no $D/lumen-remote: tools/remote.sh web install first"* ]]
 }
 
-@test "web start adds the rule and starts lumen-remote; stop undoes both; both are safe twice" {
+@test "web start becomes lumen-remote start, whose status is web start's" {
     web_installed
     remote web start
     [ "$status" -eq 0 ]
-    [[ "$output" == *"lumen-remote runs"* ]]
-    [[ "$output" == *"https://192.168.86.20:8443"* ]]
-    grep -qx 'iptables -I INPUT -p tcp --dport 8443 ! -s 192.168.86.0/24 -j REJECT' "$CALLS"
-    grep -q "^setsid $D/lumen-remote --listen 192.168.86.20:8443 --allow 192.168.86.0/24 --name 192.168.86.20 --name lumen-tv.lan$" "$CALLS"
-    pgrep -f "^$D/lumen-remote " >/dev/null
-    remote web start
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"running already"* ]]
-    [ "$(grep -c '^setsid' "$CALLS")" = 1 ]
-    remote web status
-    [[ "$output" == *"lumen-remote: running, pid"* ]]
-    [[ "$output" == *"8443 rule: in place"* ]]
-    remote web stop
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"lumen-remote stopped"* ]]
-    [ ! -s "$T/rules" ]
-    ! pgrep -f "^$D/lumen-remote " >/dev/null
-    remote web stop
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"was not running"* ]]
+    [ "$output" = "lumen-remote start: lumen-remote runs (pid 4242), at https://192.168.86.20:8443" ]
+    grep -qx 'bin|start' "$CALLS"
+    # exec: the binary took the door's place, so its parent is not the
+    # shell that ran the door.
+    grep -q '^parent|' "$CALLS"
+    ! grep -q '^parent|.*script\.sh' "$CALLS"
+    FAKE_START_STATUS=1 remote web start
+    [ "$status" -eq 1 ]
+    # The door's last line, and nothing after it.
+    [ "$(grep -v '^#' "$PROFILE/web-start.sh" | grep -v '^$' | tail -n 1)" = 'exec $BIN start' ]
 }
 
-@test "a start that fails takes its rule back out" {
+@test "web stop asks lumen-remote stop first, then does its own steps, which find nothing left" {
     web_installed
-    FAKE_START_FAILS=1 remote web start
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"did not start"* ]]
-    [[ "$output" == *"Address in use"* ]]
-    [ ! -s "$T/rules" ]
+    serve
+    printf '%s\n' "$ACCEPT" "$(reject 192.168.86.0/24)" >"$T/rules"
+    remote web stop
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "lumen-remote stop: lumen-remote stopped" ]
+    [ "${lines[1]}" = "lumen-remote stop: no 8443 rule" ]
+    [ "${lines[2]}" = "web-stop: lumen-remote was not running" ]
+    [ "${lines[3]}" = "web-stop: no 8443 rule" ]
+    [ "${#lines[@]}" -eq 4 ]
+    # The binary first, then web-stop.sh's own look at the rules.
+    [ "$(grep -v '^script|\|^parent|' "$CALLS" | head -n 2)" = "bin|stop
+iptables -L INPUT -n --line-numbers" ]
+    [ "$(cat "$T/rules")" = "$ACCEPT" ]
+    ! serving
 }
 
-@test "web start starts nothing when the rule can't go in" {
+@test "web stop alone stops lumen-remote and takes its rule out when the binary is gone" {
     web_installed
-    FAKE_NO_RULES=1 remote web start
-    [ "$status" -eq 1 ]
-    [ -z "$(grep '^setsid' "$CALLS")" ]
+    serve
+    printf '%s\n' "$ACCEPT" "$(reject 192.168.86.0/24)" "$(reject 10.0.0.0/8)" >"$T/rules"
+    mv "$D/lumen-remote" "$T/aside"
+    remote web stop
+    [ "$status" -eq 0 ]
+    ! grep -q '^bin|' "$CALLS"
+    [[ "$output" == *"web-stop: no $D/lumen-remote; web-stop.sh does it alone"* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
+    [ "$(cat "$T/rules")" = "$ACCEPT" ]
+    ! serving
+}
+
+@test "web stop does it all itself when lumen-remote stop fails" {
+    web_installed
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    FAKE_BIN=fails remote web stop
+    [ "$status" -eq 0 ]
+    grep -qx 'bin|stop' "$CALLS"
+    [[ "$output" == *"web-stop: lumen-remote stop failed (status 132); web-stop.sh does it"* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
+    [ ! -s "$T/rules" ]
+    ! serving
+
+    # And when the file there is no program at all.
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    printf '\177ELF\001\001\001 not a program\n' >"$D/lumen-remote"
+    remote web stop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"web-stop: lumen-remote stop failed (status "* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [ ! -s "$T/rules" ]
+    ! serving
 }
 
 @test "web stop takes out a rule for any network on 8443, and no other" {
     installed
-    printf '%s\n' "REJECT     tcp  --  0.0.0.0/0  0.0.0.0/0  tcp dpt:11111 reject-with icmp-port-unreachable" \
-        "REJECT     tcp  --  !10.0.0.0/8  0.0.0.0/0  tcp dpt:8443 reject-with icmp-port-unreachable" >"$T/rules"
+    printf '%s\n' "$OTHER_PORT" "$(reject 10.0.0.0/8)" >"$T/rules"
     remote web stop
     [ "$status" -eq 0 ]
-    [ "$(cat "$T/rules")" = "REJECT     tcp  --  0.0.0.0/0  0.0.0.0/0  tcp dpt:11111 reject-with icmp-port-unreachable" ]
+    [ "$(cat "$T/rules")" = "$OTHER_PORT" ]
 }
 
-@test "another rule on 8443 isn't taken for ours, and stop and remove leave it" {
+@test "web status sees the server and its rule; web stop is safe twice" {
     web_installed
-    accept="ACCEPT     tcp  --  192.168.86.5  0.0.0.0/0  tcp dpt:8443"
-    printf '%s\n' "$accept" "REJECT     tcp  --  !10.0.0.0/8  0.0.0.0/0  tcp dpt:8443 reject-with icmp-port-unreachable" >"$T/rules"
-    remote web start
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    remote web status
     [ "$status" -eq 0 ]
-    [[ "$output" == *"rejecting tcp 8443 from outside 192.168.86.0/24"* ]]
-    head -n 1 "$T/rules" | grep -q '^REJECT .*!192.168.86.0/24 .*dpt:8443 '
-    remote web start
-    [[ "$output" == *"running already"* ]]
+    [[ "$output" == *"lumen-remote: running, pid"* ]]
+    [[ "$output" == *"8443 rule: in place"* ]]
     remote web stop
     [ "$status" -eq 0 ]
-    [ "$(cat "$T/rules")" = "$accept" ]
+    remote web status
+    [[ "$output" == *"lumen-remote: not running"* ]]
+    [[ "$output" == *"8443 rule: none"* ]]
+    remote web stop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"web-stop: lumen-remote was not running"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
+}
+
+@test "web stop and remove leave another rule on 8443" {
+    web_installed
+    printf '%s\n' "$ACCEPT" "$(reject 10.0.0.0/8)" >"$T/rules"
+    remote web stop
+    [ "$status" -eq 0 ]
+    [ "$(cat "$T/rules")" = "$ACCEPT" ]
     remote web status
     [[ "$output" == *"8443 rule: none"* ]]
     remote remove
     [ "$status" -eq 0 ]
-    [ "$(cat "$T/rules")" = "$accept" ]
+    [ "$(cat "$T/rules")" = "$ACCEPT" ]
 }
 
 @test "remove stops lumen-remote, takes out its rule and deletes what web install copied" {
     web_installed
-    remote web start
-    [ "$status" -eq 0 ]
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
     remote remove
     [ "$status" -eq 0 ]
     [[ "$output" == *"stopped lumen-remote"* ]]
     [ ! -s "$T/rules" ]
     [ ! -e "$D" ]
     sleep 1
-    ! pgrep -f "^$D/lumen-remote " >/dev/null
+    ! serving
 }
 
 @test "web takes only its own subcommands" {
