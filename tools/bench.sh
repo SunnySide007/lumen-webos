@@ -394,15 +394,18 @@ relaunch_plain() {
     [ -z "$p0" ] || icons_settled "$p0" || true
 }
 
-# Waits for the icon copy of the start after $1 to end: the log's `lumend
-# icons` line, lumend's answer to the shell's ask after its first list
-# (docs/specs/icons.md), or `luna exec`, the line a build from before M5
-# writes (the last good one may be such a build). 1 if none came in time.
+# Waits for the icon copy of the start after $1 to end: a `lumend icons`
+# line that settles it (changed, unchanged, made moments ago, FAILED or
+# off; not `no answer` or `busy`, after which the shell asks again), the
+# tiles taking a new list's icons (docs/specs/icons.md), or `luna exec`,
+# the line a build from before M5 writes (the last good one may be such a
+# build). 1 if none came in time.
 icons_settled() {
     waited=0
     while [ $waited -lt "$ICON_COPY_S" ]; do
         sleep 2
-        if tv_step logsince "SINCE=$1" 2>/dev/null | grep -qE '\] (lumend icons|luna exec): '; then
+        if tv_step logsince "SINCE=$1" 2>/dev/null |
+            grep -qE '\] (lumend icons: (changed|unchanged|made moments ago|FAILED|off)|icons: [0-9]+ tiles took|luna exec: )'; then
             return 0
         fi
         waited=$((waited + 2))
