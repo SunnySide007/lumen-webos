@@ -75,8 +75,8 @@ work in Rust (M9).
 | Milestone | State |
 |---|---|
 | M0. This PC | **Done** (2026-12-03): Docker, PowerShell 7, Python 3.13, its own TV key |
-| M1. CI and tests | In review: CI on `main`, the IPK kept, Ubuntu 26.04 fixtures |
-| M2. Hand-off kit | In review: `tools/handoff.sh`, setup.md section 6, this build's rules |
+| M1. CI and tests | **Done** (6aad5a4, 2026-12-04): CI on every pull request and on `main`, each `main` build's IPK and TV binaries kept as an artifact (`lumen-tv-<commit>`, 90 days); the container on Ubuntu 26.04, with the test fixtures that broke on it fixed |
+| M2. Hand-off kit | In review: `tools/handoff.sh` (check, add, rekey, keys, forget, export, import), setup.md section 6, and how the build runs ([build.md](build.md)) |
 | M3 to M9 | To do |
 
 ## Next
