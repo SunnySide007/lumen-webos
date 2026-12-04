@@ -221,7 +221,10 @@ pub fn kill(pid: u32, hard: bool) -> io::Result<()> {
 /// with no terminal, so it outlives the SSH session that started it.
 pub fn new_session(command: &mut Command) {
     // SAFETY: the closure runs in the child between fork and exec, and calls
-    // only setsid, which is async-signal-safe and allocates nothing.
+    // only setsid, which is async-signal-safe and allocates nothing. On
+    // failure it reads errno through io::Error::last_os_error, which only
+    // reads errno into an integer (an Os error holds no allocation); the
+    // Err is returned to std, which writes its code to the parent.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
