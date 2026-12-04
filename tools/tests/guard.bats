@@ -25,12 +25,16 @@ setup() {
     export T CALLS REAL_SLEEP UDP_RULE TCP_RULE
     : >"$CALLS"
     mkdir -p "$T/bin" "$T/tmp" "$T/guard/rules" "$T/connman" "$T/misc" "$T/etc" "$T/mstack"
-    # /var/lib/lumen as on the TV: root's, writable by no one else.
+    # /var/lib/lumen and Guard's folder as on the TV: root's (here, this
+    # test's user's), writable by no one else.
     mkdir -m 755 "$T/lumen"
+    chmod 755 "$T/guard"
 
-    # The scripts with every TV path moved into this test's folder.
+    # The scripts with every TV path moved into this test's folder, and this
+    # test's user in root's place.
     for f in lumen-guard guard-apply.sh guard-undo.sh; do
         sed -e "s|/var/luna/preferences/lumen_disable|$T/lumen_disable|g" \
+            -e "s|^ROOT_UID=0\$|ROOT_UID=$(id -u)|" \
             -e "s|/var/lib/lumen/log|$T/lumen/log|g" \
             -e "s|/var/lib/lumen/guard|$T/guard|g" \
             -e "s|/var/lib/lumen |$T/lumen |g" \
@@ -79,8 +83,9 @@ EOF
     # outside: its pid in its lock file, its log made anew (the last one moved
     # to .1) or, with FAKE_NO_LOG, why not on stderr, then Guard in place
     # through the fake mount and iptables, and a fail-open on SIGTERM.
-    # FAKE_SAYS makes it say that line and end instead. `--listen` is a
-    # forwarder, an old hook's, that runs until SIGTERM.
+    # FAKE_SAYS makes it say that line and end instead; FAKE_STARTING, stay
+    # in its probe loop with nothing in place. `--listen` is a forwarder, an
+    # old hook's, that runs until SIGTERM.
     cat >"$T/guard/lumen-guard" <<'EOF'
 #!/bin/sh
 echo "guard $*" >>"$CALLS"
@@ -112,6 +117,10 @@ if [ "$1" = supervise ]; then
     if [ -n "${FAKE_SAYS:-}" ]; then
         say "$FAKE_SAYS"
         exit 0
+    fi
+    if [ -n "${FAKE_STARTING:-}" ]; then
+        trap 'exit 0' TERM
+        while :; do "$REAL_SLEEP" 0.2 & wait $!; done
     fi
     printf '# Lumen Guard\nnameserver 127.0.0.2\nnameserver 127.0.0.1\n' >"$T/guard/resolv.conf"
     mount --bind "$T/guard/resolv.conf" "$T/misc/resolv.conf"
@@ -273,8 +282,57 @@ commands() {
     rm "$T/guard/lumen-guard"
     run_door
     [ "$status" -eq 0 ]
-    [[ "$output" == *"no $T/guard/lumen-guard; nothing done"* ]]
+    [[ "$output" == *"no $T/guard/lumen-guard, or a link; nothing done"* ]]
     [ ! -s "$CALLS" ]
+}
+
+# The door, run, says $1 and starts nothing.
+door_refuses() {
+    run_door
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$1"* ]] || {
+        echo "said: $output"
+        return 1
+    }
+    sleep 0.1
+    [ ! -s "$CALLS" ]
+}
+
+@test "the door starts nothing from a binary or folder others can write, or that is a link" {
+    chmod 775 "$T/guard/lumen-guard"
+    door_refuses "$T/guard/lumen-guard is writable by others (-rwxrwxr-x"
+    chmod 757 "$T/guard/lumen-guard"
+    door_refuses "$T/guard/lumen-guard is writable by others (-rwxr-xrwx"
+    chmod 755 "$T/guard/lumen-guard"
+    chmod 775 "$T/guard"
+    door_refuses "$T/guard is writable by others (drwxrwxr-x"
+    chmod 755 "$T/guard"
+    chmod 777 "$T/lumen"
+    door_refuses "$T/lumen is writable by others (drwxrwxrwx"
+    chmod 755 "$T/lumen"
+
+    mv "$T/guard/lumen-guard" "$T/elsewhere"
+    ln -s "$T/elsewhere" "$T/guard/lumen-guard"
+    door_refuses "no $T/guard/lumen-guard, or a link; nothing done"
+    rm "$T/guard/lumen-guard"
+    mv "$T/elsewhere" "$T/guard/lumen-guard"
+    mv "$T/lumen" "$T/lumen.real"
+    ln -s "$T/lumen.real" "$T/lumen"
+    door_refuses "no $T/lumen, or a link; nothing done"
+    rm "$T/lumen"
+    mv "$T/lumen.real" "$T/lumen"
+
+    chmod 644 "$T/guard/lumen-guard"
+    door_refuses "$T/guard/lumen-guard is not a program; nothing done"
+    chmod 755 "$T/guard/lumen-guard"
+    rm "$T/guard/lumen-guard"
+    mkdir -m 755 "$T/guard/lumen-guard"
+    door_refuses "$T/guard/lumen-guard is not a program; nothing done"
+}
+
+@test "the door starts nothing that is not root's" {
+    sed -i "s|^ROOT_UID=.*|ROOT_UID=$(($(id -u) + 1))|" "$T/lumen-guard"
+    door_refuses "$T/lumen is owned by uid $(id -u), not root; nothing done"
 }
 
 @test "the door runs only the supervisor: no mount, rule, file written or /tmp" {
@@ -282,17 +340,40 @@ commands() {
     code=$(commands "$door")
     not grep -Eq '\b(mount|umount|iptables|initctl|luna-send|reboot|rm|mv|cp|mkdir|ln|chmod)\b' <<<"$code"
     not grep -q /tmp <<<"$code"
-    # Its lines that do anything: the kill switch, the binary's check, the
-    # hangup ignored, and the supervisor in the background.
-    run grep -Ev '^[[:space:]]*($|#|KILL=|BIN=|echo |exit 0$|fi$)' "$door"
-    [ "${lines[0]}" = '[ -e "$KILL" ] && exit 0' ]
-    [ "${lines[1]}" = 'if [ ! -x "$BIN" ]; then' ]
-    [ "${lines[2]}" = "trap '' HUP" ]
-    [ "${lines[3]}" = '"$BIN" supervise </dev/null >/dev/null &' ]
-    [ "${#lines[@]}" -eq 4 ]
-    # The supervisor checks the same kill switch and runs from the same path.
-    grep -qxF "KILL=$(sed -n 's/^pub const KILL: &str = "\(.*\)";$/\1/p' "$SUPERVISE/mod.rs")" "$door"
-    grep -qxF "BIN=$(sed -n 's/^pub const BIN: &str = "\(.*\)";$/\1/p' "$SUPERVISE/mod.rs")" "$door"
+    # Its lines that do anything: the kill switch, the checks of the folders
+    # and the binary, the hangup ignored, and the supervisor in the background.
+    run grep -Ev '^($|#|KILL=|DIR=|BIN=|ROOT_UID=|echo |exit 0$|fi$|done$|esac$|;;$|\*\)$)' \
+        <(sed 's/^[[:space:]]*//' "$door")
+    want=(
+        '[ -e "$KILL" ] && exit 0'
+        'for f in /var/lib/lumen "$DIR" "$BIN"; do'
+        'if [ ! -e "$f" ] || [ -L "$f" ]; then'
+        'set -- $(ls -ldn "$f")'
+        'case $1 in'
+        '?????[!w]??[!w]*) ;;'
+        'if [ "$3" != "$ROOT_UID" ]; then'
+        'if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then'
+        "trap '' HUP"
+        '"$BIN" supervise </dev/null >/dev/null &'
+    )
+    for i in "${!want[@]}"; do
+        [ "${lines[$i]}" = "${want[$i]}" ] || {
+            echo "line $i: ${lines[$i]}, not ${want[$i]}"
+            return 1
+        }
+    done
+    [ "${#lines[@]}" -eq "${#want[@]}" ]
+    # The supervisor checks the same kill switch and folders, and runs from
+    # the same path.
+    const() {
+        sed -n "s/^pub const $1: &str = \"\(.*\)\";\$/\1/p" "$SUPERVISE/mod.rs"
+    }
+    grep -qxF "KILL=$(const KILL)" "$door"
+    grep -qxF "DIR=$(const DIR)" "$door"
+    grep -qxF 'BIN=$DIR/lumen-guard' "$door"
+    [ "$(const BIN)" = "$(const DIR)/lumen-guard" ]
+    [ "$(const LUMEN)" = /var/lib/lumen ]
+    grep -qxF 'ROOT_UID=0' "$door"
 }
 
 @test "guard-apply.sh runs the pushed door and reports Guard running, with resolv.conf, the mount and the rules" {
@@ -339,11 +420,61 @@ commands() {
     [[ "$output" == *"guard: not running; resolv.conf is connman's, no nat rules"* ]]
 }
 
-@test "guard-apply.sh counts an old hook's Guard, which the supervisor leaves alone, as running" {
-    FAKE_SAYS="Guard already runs (pid 77); nothing done" PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+@test "guard-apply.sh starts nothing beside a Guard with no supervisor, and says what takes it down" {
+    # An old hook's Guard: no supervisor, only its pid file.
+    "$T/guard/lumen-guard" --listen 127.0.0.2:53 3>&- &
+    g=$!
+    echo "$g" >"$T/guard/lumen-guard.pid"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: Guard (pid $g) runs with no supervisor; tools/guard.sh remove or guard-undo.sh first"* ]]
+    [[ "$output" == *"guard: not started; a Guard with no supervisor runs"* ]]
+    not grep -q '^guard supervise' "$CALLS"
+    kill -0 "$g"
+}
+
+@test "guard-apply.sh says when the supervisor is still starting, and so does a second run" {
+    FAKE_STARTING=1 PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"lumen-guard supervise: start"* ]]
+    [[ "$output" == *"guard: still starting; tools/guard.sh status says when Guard is in place"* ]]
+    spid=$(cat "$T/guard/supervisor.pid")
+    kill -0 "$spid"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: the supervisor (pid $spid) is still starting: Guard is not in place yet; nothing done"* ]]
+    [[ "$output" == *"guard: still starting"* ]]
+    [ "$(grep -c '^guard supervise' "$CALLS")" -eq 1 ]
+}
+
+@test "guard-apply.sh and guard-undo.sh count only root's processes as the supervisor or Guard" {
+    for f in guard-apply.sh guard-undo.sh; do
+        sed -i "s|^ROOT_UID=.*|ROOT_UID=$(($(id -u) + 1))|" "$T/$f"
+    done
+    FAKE_STARTING=1 PATH="$T/bin:$PATH" "$T/guard/lumen-guard" supervise </dev/null >/dev/null 2>&1 3>&- &
+    "$T/guard/lumen-guard" --listen 127.0.0.2:53 3>&- &
+    g=$!
+    echo "$g" >"$T/guard/lumen-guard.pid"
+    for _ in $(seq 200); do
+        [ -s "$T/guard/supervisor.pid" ] && break
+        sleep 0.05
+    done
+    spid=$(cat "$T/guard/supervisor.pid")
+    PATH="$T/bin:$PATH" run sh "$T/guard-undo.sh"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Guard already runs (pid 77)"* ]]
-    [[ "$output" == *"guard: running"* ]]
+    [[ "$output" == *"no supervisor running"* ]]
+    [[ "$output" == *"Guard not running"* ]]
+    kill -0 "$spid"
+    kill -0 "$g"
+    # guard-apply.sh sees neither, so it runs the door.
+    echo "$g" >"$T/guard/lumen-guard.pid"
+    rm "$T/guard/boot-hook"
+    printf '#!/bin/sh\necho "door ran" >>"$CALLS"\n' >"$T/guard/boot-hook"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [[ "$output" != *"runs with no supervisor"* ]]
+    [[ "$output" != *"already runs"* ]]
+    grep -qx 'door ran' "$CALLS"
+    kill "$g"
 }
 
 @test "guard-apply.sh needs tools/guard.sh push first, and respects the kill switch" {
@@ -493,10 +624,12 @@ commands() {
 
 # tools/guard.sh against a fake tv.sh: `push` copies into $R, `run` and
 # `script` run here with /tmp/, /var/lib/, /etc/resolv.conf and /proc/mounts
-# moved under $R and $T, and the hook's own path is only recorded.
+# moved under $R and $T and this test's user in root's place, and the hook's
+# own path is only recorded.
 fake_tv() {
     R="$T/tv"
     mkdir -p "$R/tmp" "$R/var/lib/webosbrew/init.d" "$R/var/lib/misc" "$R/var/lib/lumen/guard" "$R/etc"
+    chmod 755 "$R/var/lib/lumen" "$R/var/lib/lumen/guard"
     echo "$CONNMAN" >"$R/var/lib/misc/resolv.conf"
     ln -s "$R/var/lib/misc/resolv.conf" "$R/etc/resolv.conf"
     cat >"$T/tv.sh" <<'EOF'
@@ -504,7 +637,8 @@ fake_tv() {
 printf '%s|%s|%s\n' "$1" "$2" "${3:-}" >>"$CALLS"
 on_tv() {
     sed -e "s|/tmp/|$R/tmp/|g" -e "s|/var/lib/|$R/var/lib/|g" \
-        -e "s|/etc/resolv.conf|$R/etc/resolv.conf|g" -e "s|/proc/mounts|$T/mounts|g"
+        -e "s|/etc/resolv.conf|$R/etc/resolv.conf|g" -e "s|/proc/mounts|$T/mounts|g" \
+        -e "s|root_uid=0|root_uid=$(id -u)|g" -e "s|^ROOT_UID=0\$|ROOT_UID=$(id -u)|"
 }
 case $1 in
     push)
@@ -604,6 +738,34 @@ guardctl() {
     LUMEN_GUARD_BIN="$T/nothing" guardctl push
     [ "$status" -eq 1 ]
     [[ "$output" == *"tools/dev.sh make guard"* ]]
+}
+
+@test "guard.sh push stops, and pushes nothing, when a folder the door checks would make it start nothing" {
+    fake_tv
+    l="$R/var/lib/lumen"
+    chmod 775 "$l/guard"
+    guardctl push
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/var/lib/lumen/guard is writable by others (drwxrwxr-x"*"fix it on the TV (for example chmod go-w), then push again"* ]]
+    chmod 755 "$l/guard"
+    chmod 757 "$l"
+    guardctl push
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/var/lib/lumen is writable by others (drwxr-xrwx"* ]]
+    chmod 755 "$l"
+    mv "$l/guard" "$l/guard.real"
+    ln -s "$l/guard.real" "$l/guard"
+    guardctl push
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/var/lib/lumen/guard is a link, or not a folder"* ]]
+    rm "$l/guard"
+    mv "$l/guard.real" "$l/guard"
+    sed -i "s|root_uid=\$(id -u)|root_uid=$(($(id -u) + 1))|" "$T/tv.sh"
+    guardctl push
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/var/lib/lumen is owned by uid $(id -u), not root"* ]]
+    not grep -q '^push|' "$CALLS"
+    [ -z "$(ls -A "$l/guard")" ]
 }
 
 @test "guard.sh install pushes, moves the hook into place whole, then runs it once" {
@@ -898,7 +1060,7 @@ EOF
     [[ "$output" == *"no log: the supervisor has not run, or its log folder failed its check:"* ]]
 }
 
-@test "guard.sh status shows the supervisor, by its lock file, and its log's last line" {
+@test "guard.sh status shows the supervisor, by its lock file, starting until Guard is in place, and its log's last line" {
     fake_tv
     # A process whose command line is the supervisor's, as /proc shows it.
     sh -c "sleep 5; :" lumen-guard supervise 3>&- &
@@ -912,17 +1074,30 @@ EOF
         echo "[1793318420] lumen-guard: a line of Guard's own"
     } >"$R/var/lib/lumen/log/lumen-guard.log"
     guardctl status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Supervisor: starting, pid $pid (Guard is not in place yet)"* ]]
+    printf '%s\n' "$OURS" >"$R/var/lib/lumen/guard/resolv.conf"
+    PATH="$T/bin:$PATH" mount --bind "$R/var/lib/lumen/guard/resolv.conf" "$R/var/lib/misc/resolv.conf"
+    guardctl status
     kill "$pid"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Supervisor: running, pid $pid"* ]]
     [[ "$output" == *"Supervisor, last line: [1793318410] lumen-guard supervise: Guard answers"* ]]
 }
 
-@test "guard.sh status counts a lock file naming another program as no supervisor" {
+@test "guard.sh status counts a lock file naming another program, or not root's, as no supervisor" {
     fake_tv
     sh -c "sleep 5; :" something else 3>&- &
     pid=$!
     echo "$pid" >"$R/var/lib/lumen/guard/supervisor.pid"
+    guardctl status
+    kill "$pid"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Supervisor: not running"* ]]
+    sh -c "sleep 5; :" lumen-guard supervise 3>&- &
+    pid=$!
+    echo "$pid" >"$R/var/lib/lumen/guard/supervisor.pid"
+    sed -i "s|root_uid=\$(id -u)|root_uid=$(($(id -u) + 1))|" "$T/tv.sh"
     guardctl status
     kill "$pid"
     [ "$status" -eq 0 ]
@@ -941,16 +1116,24 @@ EOF
     [[ "$output" != *"no log"* ]]
 }
 
-@test "guard.sh status says when Guard runs, by the pid file under /var/lib/lumen/guard" {
+@test "guard.sh status says when Guard runs, by the pid file under /var/lib/lumen/guard, and when it has no supervisor" {
     fake_tv
     "$T/guard/lumen-guard" --listen 127.0.0.2:53 3>&- &
     pid=$!
     echo "$pid" >"$R/var/lib/lumen/guard/lumen-guard.pid"
     guardctl status
-    kill "$pid"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Guard: running, pid $pid"* ]]
+    [[ "$output" == *"Guard runs with no supervisor; tools/guard.sh remove or guard-undo.sh first"* ]]
     [[ "$output" == *"no mount over resolv.conf"* ]]
+    sh -c "sleep 5; :" lumen-guard supervise 3>&- &
+    spid=$!
+    echo "$spid" >"$R/var/lib/lumen/guard/supervisor.pid"
+    guardctl status
+    kill "$pid" "$spid"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Guard: running, pid $pid"* ]]
+    [[ "$output" != *"no supervisor"* ]]
 }
 
 # The owner's controls (G2): the mode file, the learning window and the

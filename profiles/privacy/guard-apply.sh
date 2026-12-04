@@ -14,12 +14,19 @@
 # status file. Exit status 0 means the TV's DNS goes through Guard. A
 # supervisor with no safe log folder (it says why) starts Guard unlogged, so
 # there is nothing to follow: exit status 1, and tools/guard.sh status after
-# five minutes. With a supervisor already running it starts nothing. Safe to
-# run twice. busybox sh.
+# five minutes. It starts nothing while a supervisor runs (it says whether
+# that one has put Guard in place or is still starting), nor beside a Guard
+# that runs with no supervisor (an old hook's, or one whose supervisor
+# died), which guard-undo.sh takes down first. Safe to run twice. busybox sh.
 
 DIR=/var/lib/lumen/guard
 LOG=/var/lib/lumen/log/lumen-guard.log
 SUPERVISOR=$DIR/supervisor.pid
+PIDFILE=$DIR/lumen-guard.pid
+OURS=$DIR/resolv.conf
+RESOLV=/var/lib/misc/resolv.conf
+LISTEN=127.0.0.2:53
+ROOT_UID=0
 
 if [ -e /var/luna/preferences/lumen_disable ]; then
     echo "guard: /var/luna/preferences/lumen_disable exists; nothing done"
@@ -39,21 +46,44 @@ inode() {
     echo "${1:-}"
 }
 
-# The supervisor's pid, if its file names a running supervisor. The file
-# outlives a reboot, so its pid may belong to anything by now.
-supervisor() {
-    p=$(cat "$SUPERVISOR" 2>/dev/null) || return 1
+# Whether process $1 is root's: an app can take a stale pid and copy a
+# command line, but it can't run as root.
+roots() {
+    # shellcheck disable=SC2046,SC2012 # ls -ldn's mode and owner, as words
+    set -- $(ls -ldn "/proc/$1" 2>/dev/null)
+    [ "${3:-}" = "$ROOT_UID" ]
+}
+
+# The pid in file $1, if it names a running process of root's whose command
+# line has $2. The files outlive a reboot, so a pid may belong to anything.
+named() {
+    p=$(cat "$1" 2>/dev/null) || return 1
     case $p in '' | *[!0-9]*) return 1 ;; esac
-    tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" |
-        grep -q "lumen-guard supervise" || return 1
+    roots "$p" || return 1
+    tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | grep -q "$2" || return 1
     echo "$p"
 }
 
+# Guard's resolv.conf shows at connman's path: Guard is in place.
+in_place() {
+    # shellcheck disable=SC3013 # busybox's test has -ef
+    [ "$RESOLV" -ef "$OURS" ]
+}
+
 outcome=
-if p=$(supervisor); then
-    # A second one would only refuse: say so, and show what runs.
-    echo "guard: the supervisor already runs (pid $p); nothing done"
-    outcome=on
+if p=$(named "$SUPERVISOR" "lumen-guard supervise"); then
+    # A second one would only refuse: say how this one is doing.
+    if in_place; then
+        echo "guard: the supervisor already runs (pid $p); nothing done"
+        outcome=on
+    else
+        echo "guard: the supervisor (pid $p) is still starting: Guard is not in place yet; nothing done"
+        outcome=starting
+    fi
+elif g=$(named "$PIDFILE" "lumen-guard --listen $LISTEN"); then
+    # The supervisor would leave it alone and do nothing; so does this.
+    echo "guard: Guard (pid $g) runs with no supervisor; tools/guard.sh remove or guard-undo.sh first"
+    outcome=alone
 else
     # The supervisor moves its last log to $LOG.1 and makes $LOG anew in its
     # first moments, after the door has returned: only a $LOG that is not
@@ -73,9 +103,10 @@ else
         exit 1
     fi
     i=0
+    outcome=starting
     while [ "$i" -lt 330 ]; do
         case $(cat "$LOG") in
-            *"goes through Guard"* | *"already runs"*) outcome=on; break ;;
+            *"goes through Guard"*) outcome=on; break ;;
             *"fail open"* | *"nothing done"*) outcome=off; break ;;
         esac
         sleep 1
@@ -92,5 +123,6 @@ iptables -t nat -L OUTPUT -n -v
 case $outcome in
     on) echo "guard: running; guard-undo.sh or a reboot undoes it" ;;
     off) echo "guard: not running; resolv.conf is connman's, no nat rules"; exit 1 ;;
-    *) echo "guard: still starting after $i s; see $LOG"; exit 1 ;;
+    alone) echo "guard: not started; a Guard with no supervisor runs"; exit 1 ;;
+    *) echo "guard: still starting; tools/guard.sh status says when Guard is in place, and $LOG how"; exit 1 ;;
 esac

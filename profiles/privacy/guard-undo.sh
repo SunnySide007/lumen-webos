@@ -23,6 +23,7 @@ SUPERVISOR=$DIR/supervisor.pid
 OURS=$DIR/resolv.conf
 RESOLV=/var/lib/misc/resolv.conf
 LISTEN=127.0.0.2:53
+ROOT_UID=0
 
 # The last rule to Guard by its number, for an iptables whose -S output
 # doesn't feed back into -D.
@@ -69,21 +70,31 @@ alive() {
         ! grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null
 }
 
-# Guard's pid, if the pid file names a running Guard. The file outlives a
-# reboot, so its pid may belong to anything by now, this hook's shell too.
+# Whether process $1 is root's: an app can take a stale pid and copy a
+# command line, but it can't run as root.
+roots() {
+    # shellcheck disable=SC2046,SC2012 # ls -ldn's mode and owner, as words
+    set -- $(ls -ldn "/proc/$1" 2>/dev/null)
+    [ "${3:-}" = "$ROOT_UID" ]
+}
+
+# Guard's pid, if the pid file names a running Guard of root's. The file
+# outlives a reboot, so its pid may belong to anything by now.
 running() {
     p=$(cat "$PIDFILE" 2>/dev/null) || return 1
     case $p in '' | *[!0-9]*) return 1 ;; esac
+    roots "$p" || return 1
     tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" |
         grep -q "lumen-guard --listen $LISTEN" || return 1
     echo "$p"
 }
 
-# The supervisor's pid, if its file names a running supervisor. The file
-# outlives a reboot, so its pid may belong to anything by now.
+# The supervisor's pid, if its file names a running supervisor of root's.
+# The file outlives a reboot, so its pid may belong to anything by now.
 supervisor() {
     p=$(cat "$SUPERVISOR" 2>/dev/null) || return 1
     case $p in '' | *[!0-9]*) return 1 ;; esac
+    roots "$p" || return 1
     tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" |
         grep -q "lumen-guard supervise" || return 1
     echo "$p"

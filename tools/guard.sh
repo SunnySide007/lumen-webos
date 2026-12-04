@@ -8,14 +8,18 @@
 # Build the binary first: tools/dev.sh make guard
 #
 #   tools/guard.sh status    whether the door (the boot hook) and binary are
-#                            installed and current, the supervisor's pid and
-#                            its last line, Guard's pid, the resolver the TV
-#                            uses and the mount over connman's resolv.conf,
-#                            the nat rules, the mode file, Guard's status file
-#                            and what the supervisor logged
-#   tools/guard.sh push      copy the binary, profiles/guard's rules and the
-#                            door (inert there) to /var/lib/lumen/guard/,
-#                            nothing else: the by-hand path is then
+#                            installed and current, the supervisor's pid
+#                            (starting, until Guard is in place) and its last
+#                            line, Guard's pid (and whether it runs with no
+#                            supervisor), the resolver the TV uses and the
+#                            mount over connman's resolv.conf, the nat rules,
+#                            the mode file, Guard's status file and what the
+#                            supervisor logged
+#   tools/guard.sh push      check that /var/lib/lumen and its guard folder
+#                            are root's alone, as the door needs, then copy
+#                            the binary, profiles/guard's rules and the door
+#                            (inert there) to /var/lib/lumen/guard/, nothing
+#                            else: the by-hand path is then
 #                            tools/tv.sh script profiles/privacy/guard-apply.sh
 #   tools/guard.sh install   push, then the door to /var/lib/webosbrew/init.d/,
 #                            and run it once, which starts the supervisor
@@ -141,6 +145,22 @@ check_rules() {
     fi
 }
 
+# /var/lib/lumen and Guard's folder as the door and the supervisor need them:
+# root's, writable by no one else, not links. Checked before anything is
+# pushed, so a folder they would refuse fails here and not as a boot without
+# Guard. Nothing is changed to make it so.
+check_folders() {
+    bad=$("$TV" run "mkdir -p $DIR || exit 1
+        root_uid=0
+        for f in /var/lib/lumen $DIR; do
+            if [ -L \$f ] || [ ! -d \$f ]; then echo \"\$f is a link, or not a folder\"; continue; fi
+            set -- \$(ls -ldn \$f)
+            case \$1 in ?????[!w]??[!w]*) ;; *) echo \"\$f is writable by others (\$1)\"; continue ;; esac
+            [ \"\$3\" = \"\$root_uid\" ] || echo \"\$f is owned by uid \$3, not root\"
+        done" </dev/null) || die "could not check $DIR on the TV"
+    [ -z "$bad" ] || die "$(echo "$bad" | tr '\n' ' ')- the door and the supervisor would start nothing; fix it on the TV (for example chmod go-w), then push again"
+}
+
 # The binary, the rule files and the door's inert copy: checked against this
 # checkout while staged, moved into place whole (the rules as one folder, so
 # Guard never reads half a set), and checked again where they land. The
@@ -148,6 +168,7 @@ check_rules() {
 cmd_push() {
     [ -f "$BIN" ] || die "no $BIN: build it with tools/dev.sh make guard"
     check_rules
+    check_folders
     rules=$(rule_files) || die "could not list $PROFILE"
     make_stage
     "$TV" push "$BIN" "$STAGE/lumen-guard"
@@ -213,13 +234,18 @@ cmd_status() {
         if [ -f $dir/owner.txt ]; then echo "on the TV:    owner file $(sha256sum < $dir/owner.txt | cut -d" " -f1)"; else echo "on the TV:    no owner file"; fi
         if [ -f $dir/mode ]; then echo "mode file: $(cat $dir/mode)"; else echo "mode file: none (log only)"; fi
         if [ -f $dir/tls ]; then echo "TLS file: $(cat $dir/tls)"; else echo "TLS file: none (the router, in clear)"; fi
-        spid=$(cat $dir/supervisor.pid 2>/dev/null)
-        case $spid in "" | *[!0-9]*) spid= ;; esac
-        if [ -n "$spid" ] && tr "\0" " " 2>/dev/null </proc/$spid/cmdline | grep -q "lumen-guard supervise"; then echo "Supervisor: running, pid $spid"; else echo "Supervisor: not running"; fi
+        root_uid=0
+        owner() { set -- $(ls -ldn "$1" 2>/dev/null); echo "${3:-}"; }
+        named() { p=$(cat "$1" 2>/dev/null); case $p in "" | *[!0-9]*) return 1 ;; esac; [ "$(owner /proc/$p)" = "$root_uid" ] || return 1; tr "\0" " " 2>/dev/null </proc/$p/cmdline | grep -q "$2" || return 1; echo "$p"; }
+        if spid=$(named $dir/supervisor.pid "lumen-guard supervise"); then
+            if [ /var/lib/misc/resolv.conf -ef $dir/resolv.conf ]; then echo "Supervisor: running, pid $spid"; else echo "Supervisor: starting, pid $spid (Guard is not in place yet)"; fi
+        else echo "Supervisor: not running"; spid=; fi
         last=$(grep "lumen-guard supervise: " $log 2>/dev/null | tail -n 1)
         if [ -n "$last" ]; then echo "Supervisor, last line: $last"; fi
-        pid=$(cat $dir/lumen-guard.pid 2>/dev/null)
-        if [ -n "$pid" ] && tr "\0" " " 2>/dev/null </proc/$pid/cmdline | grep -q "lumen-guard --listen"; then echo "Guard: running, pid $pid"; else echo "Guard: not running"; fi
+        if pid=$(named $dir/lumen-guard.pid "lumen-guard --listen"); then
+            echo "Guard: running, pid $pid"
+            [ -n "$spid" ] || echo "Guard runs with no supervisor; tools/guard.sh remove or guard-undo.sh first"
+        else echo "Guard: not running"; fi
         grep -H "^nameserver" /etc/resolv.conf || echo "/etc/resolv.conf names no nameserver"
         mount | grep resolv || echo "no mount over resolv.conf"
         iptables -t nat -L OUTPUT -n -v | grep "to:127.0.0.2:53" || echo "no nat rules to 127.0.0.2:53"

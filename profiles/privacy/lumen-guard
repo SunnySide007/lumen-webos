@@ -11,10 +11,12 @@
 # Nothing it does outlasts the next boot.
 #
 # docs/safety.md: the door does nothing while the kill switch exists, and the
-# supervisor checks it again, then every 5 s. The supervisor's start-up ends
-# within about five minutes, with Guard in place or nothing changed, and only
-# one supervisor runs at a time (an flock it holds). It logs to
-# /var/lib/lumen/log/lumen-guard.log, keeping the run before as
+# supervisor checks it again, then every 5 s. Root runs the binary only if it,
+# Guard's folder and /var/lib/lumen are root's and writable by no one else,
+# none of them a link (as lumend's door checks its own). The supervisor's
+# start-up ends within about five minutes, with Guard in place or nothing
+# changed, and only one supervisor runs at a time (an flock it holds). It
+# logs to /var/lib/lumen/log/lumen-guard.log, keeping the run before as
 # lumen-guard.log.1; with no safe log folder it runs unlogged and says why on
 # this door's stderr, which it gives up within its first moments.
 # tools/guard.sh installs, checks and removes the door;
@@ -23,11 +25,34 @@
 # fail open.
 
 KILL=/var/luna/preferences/lumen_disable
-BIN=/var/lib/lumen/guard/lumen-guard
+DIR=/var/lib/lumen/guard
+BIN=$DIR/lumen-guard
+ROOT_UID=0
 
 [ -e "$KILL" ] && exit 0
-if [ ! -x "$BIN" ]; then
-    echo "lumen-guard: no $BIN; nothing done" >&2
+
+# Root's own: the folders and the binary, not links, writable by no one else.
+for f in /var/lib/lumen "$DIR" "$BIN"; do
+    if [ ! -e "$f" ] || [ -L "$f" ]; then
+        echo "lumen-guard: no $f, or a link; nothing done" >&2
+        exit 0
+    fi
+    # shellcheck disable=SC2046,SC2012 # ls -ldn's mode and owner, as words
+    set -- $(ls -ldn "$f")
+    case $1 in
+        ?????[!w]??[!w]*) ;;
+        *)
+            echo "lumen-guard: $f is writable by others ($1); nothing done" >&2
+            exit 0
+            ;;
+    esac
+    if [ "$3" != "$ROOT_UID" ]; then
+        echo "lumen-guard: $f is owned by uid $3, not root; nothing done" >&2
+        exit 0
+    fi
+done
+if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo "lumen-guard: $BIN is not a program; nothing done" >&2
     exit 0
 fi
 # No hangup when the SSH session that ran guard-apply.sh closes: the
