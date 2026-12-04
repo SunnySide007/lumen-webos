@@ -20,14 +20,17 @@
 //! (`/proc/net/tcp`, `tcp6`) whose inodes a process of the program holds
 //! (`/proc/<pid>/fd`), a process being the program's when `/proc/<pid>/exe`
 //! leads to it, and a socket counting only if its uid (the tables' `uid`
-//! column) is that process's real uid (`/proc/<pid>/status`). docs/device
+//! column) is one of that process's four (real, effective, saved and
+//! filesystem, the `Uid:` line of `/proc/<pid>/status`). docs/device
 //! doesn't say which uid either program runs as, so no uid is named here.
-//! A program that doesn't run, or listens on nothing, is said so in the
-//! status and gets no rule until a later round finds it; its rules stay,
-//! unless another program listens on their port now. One that moved has
-//! its old ports' rules taken out, and a rule that won't come out is held
-//! as leaving, in the note, and tried again each round. Whatever is found,
-//! the ports the household uses ([`KEEP`]) are never closed.
+//! This fails open: a socket under another uid gets no rule, and the status
+//! (and `lumend check`) names it with its uid and its holder's. A program
+//! that doesn't run, or listens on nothing, is said so in the status and
+//! gets no rule until a later round finds it; its rules stay, unless
+//! another program listens on their port now. One that moved has its old
+//! ports' rules taken out, and a rule that won't come out is held as
+//! leaving, in the note, and tried again each round. Whatever is found, the
+//! ports the household uses ([`KEEP`]) are never closed.
 //!
 //! **The rules.** One a port, as S1's for 11111:
 //! `-p tcp --dport N ! -i lo -j REJECT`, inserted at the top of `INPUT`. A
@@ -50,23 +53,35 @@
 //!
 //! **Rounds.** Rules are added once, then checked on S1's rounds (every
 //! 10 s for ten minutes, then every five): a rule gone, after LG's own
-//! iptables changes for example, is put back and logged. After any rule is
-//! added the chain is listed again, and a rule iptables took that the
-//! listing doesn't show (an iptables printing other than this module reads)
-//! stops its group with its rules taken out, so no copies pile up.
+//! iptables changes for example, is put back and logged. A round looks up
+//! every group's ports before any rule goes, so a group lets a rule go only
+//! if no other group wants its port this round (that group then answers for
+//! it), and the chain is listed again after a delete, before any rule is
+//! called in place. After any rule is added the chain is listed again, and
+//! a rule iptables took that the listing doesn't show (an iptables printing
+//! other than this module reads) stops its group with its rules taken out,
+//! so no copies pile up; what won't come out then is left to the exit and
+//! `lumend undo ports`, as a stopped group has no more rounds.
 //!
 //! **Undo.** Exactly lumend's rules: lumend's shape on a group's port, by
 //! lumend's own spec first (every copy), then whatever of that shape the
-//! listing still shows, by the spec `iptables -S INPUT` prints for it.
+//! listing still shows (one whose first delete met the lock, or the other
+//! `--syn` form of one), by the spec `iptables -S INPUT` prints for it.
 //! Never by number: another program's `-I` in between would shift the
 //! numbers onto S1's rule or R4's. The ports are the fixed ones, the ones
 //! the programs listen on now, and every port lumend added a rule for this
 //! boot, which it notes in `ports.rules` in its own folder with the boot's
 //! id: so a rule left on a port a program has since left still goes. The
-//! kill switch and the daemon's exit take out the rules it holds. An
-//! iptables step that fails is tried once more a second later, as
-//! lumen-guard's supervisor does, for the xtables lock. Nothing outlasts the
-//! next boot: iptables lives in RAM, and a note from another boot is void.
+//! kill switch and the daemon's exit take out the rules it holds. Nothing
+//! outlasts the next boot: iptables lives in RAM, and a note from another
+//! boot is void.
+//!
+//! **The xtables lock.** The B9's iptables is 1.6.0 (b9.md), whose `-w`
+//! takes no seconds and waits without limit (`-w N` came in 1.6.1), so it is
+//! never passed. An iptables step that meets the lock (exit status 4, or
+//! its message on stderr) is tried once more a second later, as
+//! lumen-guard's supervisor does; any other failure is said at once, since
+//! `lumend stop` gives the exit 5 s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -216,34 +231,83 @@ fn said(stderr: &str) -> String {
     }
 }
 
-/// `step`, and once more after [`RETRY_PAUSE`] if it fails.
-fn retried<T>(mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    step().or_else(|_| {
-        std::thread::sleep(RETRY_PAUSE);
-        step()
-    })
+/// What iptables 1.6.0 says when another program holds the xtables lock,
+/// with exit status 4 (`RESOURCE_PROBLEM`): "Another app is currently
+/// holding the xtables lock. Perhaps you want to use the -w option?".
+const LOCKED: &str = "holding the xtables lock";
+/// iptables' exit status for the lock, and for a table that changed under
+/// it (`EAGAIN`): both pass in a moment.
+const RESOURCE_PROBLEM: i32 = 4;
+
+/// An iptables step that failed: what it said, and whether it met the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fail {
+    said: String,
+    locked: bool,
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl Fail {
+    /// The same failure, `what` said before it.
+    fn after(self, what: &str) -> Self {
+        Self {
+            said: format!("{what}{}", self.said),
+            locked: self.locked,
+        }
+    }
+}
+
+/// Whether an iptables that failed so met the lock.
+fn met_lock(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(RESOURCE_PROBLEM) || stderr.contains(LOCKED)
+}
+
+/// `step`, and once more after [`RETRY_PAUSE`] if it met the lock; any
+/// other failure at once. Failed twice, both are said.
+fn retried<T>(mut step: impl FnMut() -> Result<T, Fail>) -> Result<T, Fail> {
+    match step() {
+        Err(first) if first.locked => {
+            std::thread::sleep(RETRY_PAUSE);
+            step().map_err(|second| Fail {
+                said: format!("{first}; tried again a second later: {second}"),
+                locked: second.locked,
+            })
+        }
+        done => done,
+    }
 }
 
 /// `iptables ARGS`: its stdout, or what it said if it failed.
-fn iptables(runner: &dyn Runner, args: &[&str]) -> Result<String, String> {
-    let out = runner.run(Program::Iptables, args)?;
+fn iptables(runner: &dyn Runner, args: &[&str]) -> Result<String, Fail> {
+    let out = runner.run(Program::Iptables, args).map_err(|e| Fail {
+        said: e,
+        locked: false,
+    })?;
     if out.success {
         Ok(out.stdout)
     } else {
-        Err(said(&out.stderr))
+        Err(Fail {
+            said: said(&out.stderr),
+            locked: met_lock(out.code, &out.stderr),
+        })
     }
 }
 
 /// `iptables OP …` with `rule`'s words, once.
-fn change_once(runner: &dyn Runner, op: &str, rule: Rule) -> Result<(), String> {
+fn change_once(runner: &dyn Runner, op: &str, rule: Rule) -> Result<(), Fail> {
     let words = rule.args();
     let mut args = vec![op];
     args.extend(words.iter().map(String::as_str));
     iptables(runner, &args).map(drop)
 }
 
-/// `iptables OP …` with `rule`'s words, tried again once if it fails.
-fn change(runner: &dyn Runner, op: &str, rule: Rule) -> Result<(), String> {
+/// `iptables OP …` with `rule`'s words, tried again once if it met the lock.
+fn change(runner: &dyn Runner, op: &str, rule: Rule) -> Result<(), Fail> {
     retried(|| change_once(runner, op, rule))
 }
 
@@ -289,9 +353,9 @@ fn shape(line: &str) -> Option<Rule> {
 }
 
 /// lumend's rules in `INPUT`, as `iptables -L INPUT -n -v` shows them.
-fn listed(runner: &dyn Runner) -> Result<BTreeSet<Rule>, String> {
+fn listed(runner: &dyn Runner) -> Result<BTreeSet<Rule>, Fail> {
     let text = iptables(runner, &["-L", "INPUT", "-n", "-v"])
-        .map_err(|e| format!("iptables -L failed: {e}"))?;
+        .map_err(|e| e.after("iptables -L failed: "))?;
     Ok(text.lines().filter_map(shape).collect())
 }
 
@@ -405,11 +469,12 @@ impl Out {
 }
 
 /// `rules` out of `INPUT`: each by lumend's own spec, every copy; then
-/// whatever of lumend's shape the listing still shows on their ports (one a
-/// busy lock kept, or one added in another way that lists the same), each
+/// whatever of lumend's shape the listing still shows on their ports (one
+/// whose first delete met the lock, or the other `--syn` form of one), each
 /// by the spec `iptables -S INPUT` prints for it. A delete by spec can't
 /// hit another rule if the chain changes in between, as a number could.
-/// Each listing, and each delete of the second kind, is tried again once.
+/// Each listing, and each delete of the second kind, is tried again once if
+/// it meets the lock.
 fn take_out(runner: &dyn Runner, rules: &BTreeSet<Rule>) -> Out {
     let ports: BTreeSet<u16> = rules.iter().map(|r| r.port).collect();
     let mut out = Out {
@@ -436,7 +501,7 @@ fn take_out(runner: &dyn Runner, rules: &BTreeSet<Rule>) -> Out {
                 .filter(|r| ports.contains(&r.port))
                 .collect(),
             Err(e) => {
-                out.left = Err(e);
+                out.left = Err(e.to_string());
                 return out;
             }
         };
@@ -588,42 +653,60 @@ fn socket_inode(link: &Path) -> Option<u64> {
         .ok()
 }
 
-/// A process holding a socket: its executable and its real uid.
+/// A process holding a socket: its executable, and its four uids (real,
+/// effective, saved and filesystem) from the `Uid:` line of its status.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Owner {
     exe: PathBuf,
-    uid: u32,
+    uids: [u32; 4],
+}
+
+/// `uid 0`, or `uids 1000 0 0 0` when they differ.
+fn uid_words(uids: &[u32; 4]) -> String {
+    if uids.iter().all(|&u| u == uids[0]) {
+        format!("uid {}", uids[0])
+    } else {
+        format!("uids {} {} {} {}", uids[0], uids[1], uids[2], uids[3])
+    }
 }
 
 impl Owner {
-    /// `/usr/sbin/xinetd (uid 0)`, and the socket's uid if it differs.
+    /// Whether a socket of `socket_uid` counts as this process's.
+    fn has(&self, socket_uid: u32) -> bool {
+        self.uids.contains(&socket_uid)
+    }
+
+    /// `/usr/sbin/xinetd (uid 0)`, and the socket's uid if none of the
+    /// process's is it.
     fn describe(&self, socket_uid: u32) -> String {
-        if self.uid == socket_uid {
-            format!("{} (uid {})", self.exe.display(), self.uid)
+        let uids = uid_words(&self.uids);
+        if self.has(socket_uid) {
+            format!("{} ({uids})", self.exe.display())
         } else {
             format!(
-                "{} (uid {}, the socket's uid {socket_uid})",
-                self.exe.display(),
-                self.uid
+                "{} ({uids}, the socket's uid {socket_uid})",
+                self.exe.display()
             )
         }
     }
 }
 
-/// A process's real uid, from `/proc/<pid>/status`.
-fn real_uid(root: &Root, pid: &str) -> Option<u32> {
+/// A process's four uids, from `/proc/<pid>/status`.
+fn uids(root: &Root, pid: &str) -> Option<[u32; 4]> {
     let text = read_small(root, &format!("/proc/{pid}/status"), 8 << 10)?;
-    text.lines()
+    let words: Vec<u32> = text
+        .lines()
         .find_map(|l| l.strip_prefix("Uid:"))?
         .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    words.try_into().ok()
 }
 
 /// The sockets held by the processes running `program` (every process,
 /// with `None`), each with every process that holds it; and how many
-/// processes ran it. A process whose real uid can't be read holds none.
+/// processes ran it. A process whose uids can't be read holds none.
 fn holders(root: &Root, program: Option<&str>) -> (usize, BTreeMap<u64, BTreeSet<Owner>>) {
     let mut procs = 0;
     let mut sockets: BTreeMap<u64, BTreeSet<Owner>> = BTreeMap::new();
@@ -645,13 +728,13 @@ fn holders(root: &Root, program: Option<&str>) -> (usize, BTreeMap<u64, BTreeSet
             continue;
         }
         procs += 1;
-        let Some(uid) = real_uid(root, pid) else {
+        let Some(uids) = uids(root, pid) else {
             continue;
         };
         let Ok(fds) = std::fs::read_dir(root.path(&format!("/proc/{pid}/fd"))) else {
             continue;
         };
-        let owner = Owner { exe, uid };
+        let owner = Owner { exe, uids };
         for fd in fds.take(MAX_FDS).flatten() {
             if let Some(inode) = std::fs::read_link(fd.path())
                 .ok()
@@ -703,9 +786,9 @@ impl Scan {
     }
 
     /// Who listens on `port`, if a process other than `program`'s does (a
-    /// process of it counts under the socket's uid only) and `program`
-    /// doesn't. A socket whose holder isn't seen says nothing: it may be
-    /// `program`'s, in a process going away.
+    /// process of it counts only if the socket's uid is one of its own) and
+    /// `program` doesn't. A socket whose holder isn't seen says nothing: it
+    /// may be `program`'s, in a process going away.
     fn other_than(&self, port: u16, program: &str) -> Option<String> {
         let mut other = false;
         for s in self.on(port) {
@@ -714,7 +797,7 @@ impl Scan {
             };
             if owners
                 .iter()
-                .any(|o| o.exe == Path::new(program) && o.uid == s.uid)
+                .any(|o| o.exe == Path::new(program) && o.has(s.uid))
             {
                 return None;
             }
@@ -724,14 +807,36 @@ impl Scan {
     }
 }
 
+/// A listening socket a program holds whose uid is none of its holders'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foreign {
+    pub port: u16,
+    pub socket_uid: u32,
+    /// Each holding process's four uids.
+    pub holders: Vec<[u32; 4]>,
+}
+
+impl Foreign {
+    /// `tcp 39729 (the socket's uid 0; held under uid 1000)`.
+    fn describe(&self) -> String {
+        let held: Vec<String> = self.holders.iter().map(uid_words).collect();
+        format!(
+            "tcp {} (the socket's uid {}; held under {})",
+            self.port,
+            self.socket_uid,
+            held.join(" and ")
+        )
+    }
+}
+
 /// What a program's lookup found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     /// No process runs it.
     NotRunning,
-    /// It runs, and listens on no tcp port outside loopback under its own
-    /// uid; how many of the sockets it holds there are another uid's.
-    NoPort(usize),
+    /// It runs, and listens on no tcp port outside loopback under one of
+    /// its own uids; the sockets it holds there under another, if any.
+    NoPort(Vec<Foreign>),
     /// More ports than [`MAX_FOUND`]: none is taken.
     TooMany(usize),
     /// Its ports, in order.
@@ -742,12 +847,25 @@ impl Found {
     fn why(&self, program: &str) -> String {
         match self {
             Self::NotRunning => format!("not found: {program} doesn't run"),
-            Self::NoPort(0) => {
+            Self::NoPort(foreign) if foreign.is_empty() => {
                 format!("not found: {program} listens on no tcp port outside loopback")
             }
-            Self::NoPort(n) => format!(
-                "not found: {program} listens on no tcp port outside loopback under its own uid ({n} socket(s) it holds are another uid's, none taken)"
-            ),
+            Self::NoPort(foreign) => {
+                let sockets: Vec<String> = foreign
+                    .iter()
+                    .take(MAX_FOUND)
+                    .map(Foreign::describe)
+                    .collect();
+                format!(
+                    "not found: {program} listens on no tcp port outside loopback under one of its own uids; none taken of {}{}",
+                    sockets.join(", "),
+                    if foreign.len() > MAX_FOUND {
+                        format!(" and {} more", foreign.len() - MAX_FOUND)
+                    } else {
+                        String::new()
+                    }
+                )
+            }
             Self::TooMany(n) => {
                 format!("refused: {program} listens on {n} tcp ports, more than {MAX_FOUND}")
             }
@@ -757,26 +875,30 @@ impl Found {
 }
 
 /// The tcp ports `program` listens on outside loopback: those of the
-/// sockets a process of it holds, whose uid is that process's real uid.
+/// sockets a process of it holds, whose uid is one of that process's.
 pub fn found(root: &Root, program: &str) -> Found {
     let (procs, held) = holders(root, Some(program));
     if procs == 0 {
         return Found::NotRunning;
     }
     let mut ports = BTreeSet::new();
-    let mut other_uid = 0;
+    let mut foreign = Vec::new();
     for s in listening(root) {
         let Some(owners) = held.get(&s.inode) else {
             continue;
         };
-        if owners.iter().any(|o| o.uid == s.uid) {
+        if owners.iter().any(|o| o.has(s.uid)) {
             ports.insert(s.port);
         } else {
-            other_uid += 1;
+            foreign.push(Foreign {
+                port: s.port,
+                socket_uid: s.uid,
+                holders: owners.iter().map(|o| o.uids).collect(),
+            });
         }
     }
     match ports.len() {
-        0 => Found::NoPort(other_uid),
+        0 => Found::NoPort(foreign),
         n if n > MAX_FOUND => Found::TooMany(n),
         _ => Found::Ports(ports.into_iter().collect()),
     }
@@ -931,6 +1053,25 @@ struct Held {
     failed: bool,
 }
 
+/// What one round does for one group, worked out before any rule changes.
+struct Plan {
+    /// Its rules this round, or why its program wasn't found, and where.
+    found: Result<Wanted, (Found, &'static str)>,
+    /// The rules it lets go, each with why.
+    go: BTreeMap<Rule, String>,
+    /// The ports it keeps a rule on after this round.
+    keeps: BTreeSet<u16>,
+}
+
+/// A group's rules this round.
+struct Wanted {
+    want: BTreeSet<Rule>,
+    /// Its ports the household uses, left open.
+    kept_open: Vec<u16>,
+    /// The program they were found as, for a program's group.
+    program: Option<&'static str>,
+}
+
 impl Held {
     /// The status, and a log line when it changes.
     fn set(&mut self, status: String, lines: &mut Vec<String>) {
@@ -957,17 +1098,80 @@ impl Held {
         }
     }
 
+    /// This round's plan: the ports it wants, from its program's sockets
+    /// for a program's group, and the rules it lets go.
+    fn plan(&self, root: &Root, range: Option<(u16, u16)>, scan: &mut Option<Scan>) -> Plan {
+        let (ports, program) = match self.group.find {
+            Find::Fixed(ports) => (ports.to_vec(), None),
+            Find::Program(path) => match found(root, path) {
+                Found::Ports(ports) => (ports, Some(path)),
+                other => {
+                    // Rules on ports nothing listens on now are kept: the
+                    // program may come back on them. One on a port another
+                    // program listens on now goes. /proc is read whole only
+                    // if there is such a rule to look at.
+                    let mut go = BTreeMap::new();
+                    if !self.rules.is_empty() {
+                        let scan = scan.get_or_insert_with(|| Scan::read(root));
+                        for &r in &self.rules {
+                            if let Some(who) = scan.other_than(r.port, path) {
+                                go.insert(r, format!("{who} listens on it now"));
+                            }
+                        }
+                    }
+                    for &r in &self.leaving {
+                        go.entry(r).or_insert_with(|| format!("{path} left it"));
+                    }
+                    let keeps = self
+                        .rules
+                        .iter()
+                        .filter(|r| !go.contains_key(r))
+                        .map(|r| r.port)
+                        .collect();
+                    return Plan {
+                        found: Err((other, path)),
+                        go,
+                        keeps,
+                    };
+                }
+            },
+        };
+        let (kept_open, ports): (Vec<u16>, Vec<u16>) =
+            ports.into_iter().partition(|p| KEEP.contains(p));
+        let want: BTreeSet<Rule> = ports.iter().map(|&p| Rule::for_port(p, range)).collect();
+        // A program that moved: the ports it left lose their rules, and a
+        // rule that didn't come out before is tried again.
+        let who = program.unwrap_or("its program");
+        let go = self
+            .all()
+            .into_iter()
+            .filter(|r| !want.contains(r))
+            .map(|r| (r, format!("{who} left it")))
+            .collect();
+        let keeps = want.iter().map(|r| r.port).collect();
+        Plan {
+            found: Ok(Wanted {
+                want,
+                kept_open,
+                program,
+            }),
+            go,
+            keeps,
+        }
+    }
+
     /// `go`'s rules let go, each with why: out of `INPUT`, and forgotten
     /// only once a fresh listing shows them gone; until then each is held
-    /// as leaving. A port another group holds (`others`) keeps its rule,
-    /// which that group answers for.
+    /// as leaving. A port another group keeps a rule on this round
+    /// (`others`) keeps it, and that group answers for it. Whether any rule
+    /// was deleted.
     fn let_go(
         &mut self,
         go: &BTreeMap<Rule, String>,
         others: &BTreeSet<u16>,
         runner: &dyn Runner,
         lines: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let name = self.group.name;
         let mut out_now = BTreeSet::new();
         for (&rule, why) in go {
@@ -983,7 +1187,7 @@ impl Held {
             }
         }
         if out_now.is_empty() {
-            return;
+            return false;
         }
         let out = take_out(runner, &out_now);
         let gone = out.gone(&out_now);
@@ -1005,6 +1209,7 @@ impl Held {
                 ));
             }
         }
+        out.n > 0
     }
 }
 
@@ -1054,104 +1259,94 @@ impl Ports {
         self.rules().is_empty()
     }
 
-    /// One round: each group's rules looked for in `INPUT`, and added or
-    /// put back where they are not; a program's ports looked up again, and
-    /// the rules it no longer needs let go. A line for each thing done or
-    /// changed.
+    /// Every live group waiting for a listing that failed.
+    fn waiting(&mut self, e: &Fail, lines: &mut Vec<String>) {
+        for h in self.held.iter_mut().filter(|h| !h.failed) {
+            h.set(format!("waiting: {e}; looking again next round"), lines);
+        }
+    }
+
+    /// One round, in three steps: every group's plan (its program's ports
+    /// looked up again); the rules no group needs now let go; then, from a
+    /// fresh listing if anything was deleted, each group's rules looked for
+    /// in `INPUT`, and added or put back where they are not. A line for
+    /// each thing done or changed.
     pub fn round(&mut self, root: &Root, runner: &dyn Runner) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.live() {
             return lines;
         }
-        let listed = match listed(runner) {
+        let mut chain = match listed(runner) {
             Ok(listed) => listed,
             Err(e) => {
-                for h in self.held.iter_mut().filter(|h| !h.failed) {
-                    h.set(
-                        format!("waiting: {e}; looking again next round"),
-                        &mut lines,
-                    );
-                }
+                self.waiting(&e, &mut lines);
                 return lines;
             }
         };
         let range = self.range;
-        // The ports each group answers for as the round starts.
-        let held_ports: Vec<BTreeSet<u16>> = self
+        let mut scan: Option<Scan> = None;
+        let plans: Vec<Option<Plan>> = self
             .held
             .iter()
-            .map(|h| h.all().iter().map(|r| r.port).collect())
+            .map(|h| (!h.failed).then(|| h.plan(root, range, &mut scan)))
             .collect();
-        let mut scan: Option<Scan> = None;
-        let mut added = Vec::new();
-        for (i, h) in self.held.iter_mut().enumerate() {
-            if h.failed {
+        let mut deleted = false;
+        for (i, (h, plan)) in self.held.iter_mut().zip(&plans).enumerate() {
+            let Some(plan) = plan else {
                 continue;
-            }
-            let others: BTreeSet<u16> = held_ports
+            };
+            let others: BTreeSet<u16> = plans
                 .iter()
                 .enumerate()
                 .filter(|&(j, _)| j != i)
-                .flat_map(|(_, ports)| ports.iter().copied())
+                .flat_map(|(_, p)| p.iter().flat_map(|p| p.keeps.iter().copied()))
                 .collect();
-            let name = h.group.name;
-            let (ports, program) = match h.group.find {
-                Find::Fixed(ports) => (ports.to_vec(), None),
-                Find::Program(path) => match found(root, path) {
-                    Found::Ports(found) => (found, Some(path)),
-                    other => {
-                        // Rules on ports nothing listens on now are kept:
-                        // the program may come back on them. One on a port
-                        // another program listens on now goes.
-                        let scan = scan.get_or_insert_with(|| Scan::read(root));
-                        let mut go: BTreeMap<Rule, String> = h
-                            .rules
-                            .iter()
-                            .filter_map(|&r| {
-                                scan.other_than(r.port, path)
-                                    .map(|who| (r, format!("{who} listens on it now")))
-                            })
-                            .collect();
-                        for &r in &h.leaving {
-                            go.entry(r).or_insert_with(|| format!("{path} left it"));
-                        }
-                        h.let_go(&go, &others, runner, &mut lines);
-                        let stay: BTreeSet<Rule> = h.rules.intersection(&listed).copied().collect();
-                        let rules = if stay.is_empty() {
-                            "no rule".to_owned()
-                        } else {
-                            format!("its rules stay: {}", describe(&stay))
-                        };
-                        h.set(
-                            format!(
-                                "{}; {rules}{}; looking again each round",
-                                other.why(path),
-                                h.leaving_note()
-                            ),
-                            &mut lines,
-                        );
-                        continue;
-                    }
-                },
+            if let Ok(wanted) = &plan.found {
+                h.leaving.retain(|r| !wanted.want.contains(r));
+            }
+            deleted |= h.let_go(&plan.go, &others, runner, &mut lines);
+        }
+        // What the deletes took, before any rule is called in place.
+        if deleted {
+            chain = match listed(runner) {
+                Ok(listed) => listed,
+                Err(e) => {
+                    self.waiting(&e, &mut lines);
+                    self.renote(root, &mut lines);
+                    return lines;
+                }
             };
-            let (kept_open, ports): (Vec<u16>, Vec<u16>) =
-                ports.into_iter().partition(|p| KEEP.contains(p));
-            let want: BTreeSet<Rule> = ports.iter().map(|&p| Rule::for_port(p, range)).collect();
-            // A program that moved: the ports it left lose their rules,
-            // and a rule that didn't come out before is tried again.
-            let who = program.unwrap_or("its program");
-            let go: BTreeMap<Rule, String> = h
-                .all()
-                .into_iter()
-                .filter(|r| !want.contains(r))
-                .map(|r| (r, format!("{who} left it")))
-                .collect();
-            h.leaving.retain(|r| !want.contains(r));
-            h.let_go(&go, &others, runner, &mut lines);
+        }
+        let mut added = Vec::new();
+        for (i, (h, plan)) in self.held.iter_mut().zip(plans).enumerate() {
+            let Some(plan) = plan else {
+                continue;
+            };
+            let name = h.group.name;
+            let wanted = match plan.found {
+                Ok(wanted) => wanted,
+                Err((other, path)) => {
+                    let stay: BTreeSet<Rule> = h.rules.intersection(&chain).copied().collect();
+                    let rules = if stay.is_empty() {
+                        "no rule".to_owned()
+                    } else {
+                        format!("its rules stay: {}", describe(&stay))
+                    };
+                    h.set(
+                        format!(
+                            "{}; {rules}{}; looking again each round",
+                            other.why(path),
+                            h.leaving_note()
+                        ),
+                        &mut lines,
+                    );
+                    continue;
+                }
+            };
             let mut status = String::new();
             let mut in_place = BTreeSet::new();
-            for &rule in &want {
-                if listed.contains(&rule) {
+            for &rule in &wanted.want {
+                if chain.contains(&rule) {
                     if h.rules.insert(rule) {
                         lines.push(format!(
                             "ports {name}: {}: the rule was in place already",
@@ -1183,13 +1378,13 @@ impl Ports {
             } else {
                 status.push_str(&format!("in place: {}", describe(&in_place)));
             }
-            if let Some(path) = program {
+            if let Some(path) = wanted.program {
                 status.push_str(&format!(", found as {path}'s"));
             }
-            if !kept_open.is_empty() {
+            if !wanted.kept_open.is_empty() {
                 status.push_str(&format!(
                     "; tcp {} left open: the household uses it",
-                    join(&kept_open)
+                    join(&wanted.kept_open)
                 ));
             }
             status.push_str(&h.leaving_note());
@@ -1213,14 +1408,16 @@ impl Ports {
 
     /// The rules just added, looked for in a fresh listing. One iptables
     /// took that the listing doesn't show would be added again each round,
-    /// so its group stops, with its rules taken out.
+    /// so its group stops, with its rules taken out; what won't come out is
+    /// left to the exit and `lumend undo ports`, since a stopped group has
+    /// no more rounds.
     fn check_added(
         &mut self,
         runner: &dyn Runner,
         added: &[(usize, Rule)],
         lines: &mut Vec<String>,
     ) {
-        let shown = match listed(runner) {
+        let shown = match retried(|| listed(runner)) {
             Ok(shown) => shown,
             Err(e) => {
                 lines.push(format!("ports: the rules just added not checked: {e}"));
@@ -1237,24 +1434,46 @@ impl Ports {
                 continue;
             }
             // One `-D` each: copies the listing can't show can't be counted.
+            let mut kept = BTreeSet::new();
+            let mut why = None;
             for &rule in &unseen {
-                if change(runner, "-D", rule).is_ok() {
-                    h.rules.remove(&rule);
+                match change(runner, "-D", rule) {
+                    Ok(()) => {
+                        h.rules.remove(&rule);
+                    }
+                    Err(e) => {
+                        kept.insert(rule);
+                        why.get_or_insert(e.to_string());
+                    }
                 }
             }
             let seen: BTreeSet<Rule> = h.all().difference(&unseen).copied().collect();
             if !seen.is_empty() {
                 let out = take_out(runner, &seen);
                 lines.extend(out.lines());
-                for r in out.gone(&seen) {
-                    h.rules.remove(&r);
-                    h.leaving.remove(&r);
+                let gone = out.gone(&seen);
+                for r in &gone {
+                    h.rules.remove(r);
+                    h.leaving.remove(r);
+                }
+                if gone.len() < seen.len() {
+                    kept.extend(seen.difference(&gone));
+                    why.get_or_insert(out.why());
                 }
             }
             h.failed = true;
+            let after = if kept.is_empty() {
+                "its rules taken out".to_owned()
+            } else {
+                format!(
+                    "FAILED to take out {} ({}); the exit or `lumend undo ports` takes them out",
+                    describe(&kept),
+                    why.unwrap_or_default()
+                )
+            };
             h.set(
                 format!(
-                    "FAILED, stopped: iptables took {} but INPUT's listing doesn't show it, so it would be added again each round; taken out",
+                    "FAILED, stopped: iptables took {} but INPUT's listing doesn't show it, so it would be added again each round; {after}",
                     describe(&unseen)
                 ),
                 lines,
@@ -1401,32 +1620,36 @@ pub mod fake {
     use std::sync::Mutex;
 
     /// A rule in the chain: its words after `-I INPUT`, how `-L -n -v`
-    /// shows it after the counters, how `-S` prints it after `-A `, and
-    /// whether `-D` by lumend's spec misses it (a rule added in some other
-    /// way that lists the same; its `-S` spec still hits it).
+    /// shows it after the counters, and how `-S` prints it after `-A `. A
+    /// `-D` with either spec deletes it, as libiptc compares the whole entry
+    /// whichever words named it.
     #[derive(Debug, Clone)]
     pub struct Entry {
         pub spec: String,
         pub shown: String,
         pub saved: String,
-        pub hidden: bool,
     }
 
-    /// iptables' `INPUT`: `-I` of lumend's rules, `-D` by spec (lumend's,
-    /// or the one `-S` prints), `-L INPUT -n -v` printed as iptables prints
-    /// it, and `-S INPUT`. It logs every call.
+    /// iptables 1.6.0's `INPUT`: `-I` of lumend's rules, `-D` by spec
+    /// (lumend's, or the one `-S` prints), `-L INPUT -n -v` printed as
+    /// iptables prints it, and `-S INPUT`. It logs every call.
     #[derive(Debug, Default)]
     pub struct FakeIptables {
         pub chain: Mutex<Vec<Entry>>,
         pub log: Mutex<Vec<String>>,
         /// `-I` works, but the listing shows the rule in another shape.
         pub unlisted_adds: Mutex<bool>,
-        /// `-L` and `-S` fail.
+        /// `-L` and `-S` fail, for good.
         pub list_fails: Mutex<bool>,
+        /// `-I` fails, for good.
         pub add_fails: Mutex<bool>,
-        /// The next this many `-I` and `-D` fail, as with the xtables lock
-        /// held.
+        /// `-D` fails, for good.
+        pub delete_fails: Mutex<bool>,
+        /// The next this many calls of any kind meet the xtables lock, as
+        /// 1.6.0 takes it for listings too.
         pub busy: Mutex<usize>,
+        /// The next call starting with each of these meets the lock, once.
+        pub busy_on: Mutex<Vec<String>>,
         /// Inserted at the top just after the next `-S` answers: another
         /// program's `-I` between a listing and a delete.
         pub after_save: Mutex<Vec<Entry>>,
@@ -1454,6 +1677,9 @@ pub mod fake {
         )
     }
 
+    /// iptables 1.6.0's words when the lock is held, which it exits 4 with.
+    pub const LOCKED_SAID: &str = "Another app is currently holding the xtables lock. Perhaps you want to use the -w option?\n";
+
     /// S1's rule for 11111, which has lumend's shape.
     pub const S1_SPEC: &str = "INPUT -p tcp --dport 11111 ! -i lo -j REJECT";
     /// Lumen Remote's rule for 8443 (R4), which hasn't.
@@ -1475,22 +1701,16 @@ pub mod fake {
         }
 
         /// A rule at the end of the chain.
-        pub fn seed(&self, spec: &str, shown: &str, saved: &str, hidden: bool) {
+        pub fn seed(&self, spec: &str, shown: &str, saved: &str) {
             self.chain.lock().unwrap().push(Entry {
                 spec: spec.to_owned(),
                 shown: shown.to_owned(),
                 saved: saved.to_owned(),
-                hidden,
             });
         }
 
-        pub fn seed_ours(&self, rule: Rule, hidden: bool) {
-            self.seed(
-                &rule.args().join(" "),
-                &shown(rule),
-                &saved_spec(rule),
-                hidden,
-            );
+        pub fn seed_ours(&self, rule: Rule) {
+            self.seed(&rule.args().join(" "), &shown(rule), &saved_spec(rule));
         }
 
         /// S1's and R4's rules, which nothing here may touch.
@@ -1499,8 +1719,13 @@ pub mod fake {
                 port: 11111,
                 syn: false,
             };
-            self.seed(S1_SPEC, &shown(s1), &saved_spec(s1), false);
-            self.seed(R4_SPEC, R4_SHOWN, R4_SAVED, false);
+            self.seed(S1_SPEC, &shown(s1), &saved_spec(s1));
+            self.seed(R4_SPEC, R4_SHOWN, R4_SAVED);
+        }
+
+        /// The next call starting with `prefix` meets the lock.
+        pub fn busy_once(&self, prefix: &str) {
+            self.busy_on.lock().unwrap().push(prefix.to_owned());
         }
 
         /// The specs in the chain, in order.
@@ -1559,8 +1784,13 @@ pub mod fake {
             out
         }
 
-        /// Whether this change meets the lock.
-        fn meets_busy(&self) -> bool {
+        /// Whether the call `line` meets the lock.
+        fn meets_lock(&self, line: &str) -> bool {
+            let mut on = self.busy_on.lock().unwrap();
+            if let Some(i) = on.iter().position(|p| line.starts_with(p.as_str())) {
+                on.remove(i);
+                return true;
+            }
             let mut busy = self.busy.lock().unwrap();
             if *busy == 0 {
                 return false;
@@ -1570,32 +1800,32 @@ pub mod fake {
         }
     }
 
-    fn answer(success: bool, stdout: String, stderr: &str) -> Result<Output, String> {
+    fn answer(code: i32, stdout: String, stderr: &str) -> Result<Output, String> {
         Ok(Output {
-            success,
+            success: code == 0,
+            code: Some(code),
             stdout,
             stderr: stderr.to_owned(),
         })
     }
 
-    const LOCKED: &str = "Another app is currently holding the xtables lock. Perhaps you want to use the -w option?\n";
-
     impl Runner for FakeIptables {
         fn run(&self, program: Program, args: &[&str]) -> Result<Output, String> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("{} {}", program.name(), args.join(" ")));
+            let line = format!("{} {}", program.name(), args.join(" "));
+            self.log.lock().unwrap().push(line.clone());
             if program != Program::Iptables {
                 return Err("no fake answer".to_owned());
+            }
+            if self.meets_lock(&line) {
+                return answer(4, String::new(), LOCKED_SAID);
             }
             match args {
                 ["-L", "INPUT", "-n", "-v"] | ["-S", "INPUT"] => {
                     if *self.list_fails.lock().unwrap() {
                         return answer(
-                            false,
+                            3,
                             String::new(),
-                            "iptables: Resource temporarily unavailable.\n",
+                            "iptables v1.6.0: can't initialize iptables table `filter': Permission denied (you must be root)\n",
                         );
                     }
                     let text = if args[0] == "-S" {
@@ -1609,7 +1839,7 @@ pub mod fake {
                     } else {
                         self.listing()
                     };
-                    answer(true, text, "")
+                    answer(0, text, "")
                 }
                 ["-I", "INPUT", rest @ ..] => {
                     let spec = format!("INPUT {}", rest.join(" "));
@@ -1621,14 +1851,11 @@ pub mod fake {
                             syn: rest.contains(&"--syn"),
                         });
                     let Some(rule) = rule.filter(|r| r.args().join(" ") == spec) else {
-                        return answer(false, String::new(), "iptables: not a rule of lumend's\n");
+                        return answer(1, String::new(), "iptables: not a rule of lumend's\n");
                     };
-                    if self.meets_busy() {
-                        return answer(false, String::new(), LOCKED);
-                    }
                     if *self.add_fails.lock().unwrap() {
                         return answer(
-                            false,
+                            1,
                             String::new(),
                             "iptables: No chain/target/match by that name.\n",
                         );
@@ -1647,33 +1874,33 @@ pub mod fake {
                             spec,
                             shown,
                             saved: saved_spec(rule),
-                            hidden: false,
                         },
                     );
-                    answer(true, String::new(), "")
+                    answer(0, String::new(), "")
                 }
                 ["-D", "INPUT", rest @ ..] => {
-                    if self.meets_busy() {
-                        return answer(false, String::new(), LOCKED);
+                    if *self.delete_fails.lock().unwrap() {
+                        return answer(
+                            1,
+                            String::new(),
+                            "iptables: Invalid argument. Run `dmesg' for more information.\n",
+                        );
                     }
                     let spec = format!("INPUT {}", rest.join(" "));
                     let mut chain = self.chain.lock().unwrap();
-                    match chain
-                        .iter()
-                        .position(|e| (!e.hidden && e.spec == spec) || e.saved == spec)
-                    {
+                    match chain.iter().position(|e| e.spec == spec || e.saved == spec) {
                         Some(i) => {
                             chain.remove(i);
-                            answer(true, String::new(), "")
+                            answer(0, String::new(), "")
                         }
                         None => answer(
-                            false,
+                            1,
                             String::new(),
                             "iptables: Bad rule (does a matching rule exist in that chain?).\n",
                         ),
                     }
                 }
-                _ => answer(false, String::new(), "iptables: unknown arguments\n"),
+                _ => answer(2, String::new(), "iptables: unknown arguments\n"),
             }
         }
     }
@@ -1778,15 +2005,22 @@ mod tests {
             self.process_as(pid, exe, 0, inodes);
         }
 
-        /// A process running `exe` with the real uid `uid`.
+        /// A process running `exe` as `uid`, all four of its uids.
         fn process_as(&self, pid: u32, exe: &str, uid: u32, inodes: &[u64]) {
+            self.process_uids(pid, exe, [uid; 4], inodes);
+        }
+
+        /// A process running `exe` with these real, effective, saved and
+        /// filesystem uids.
+        fn process_uids(&self, pid: u32, exe: &str, uids: [u32; 4], inodes: &[u64]) {
             let dir = self.base.join(format!("proc/{pid}"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("fd")).unwrap();
+            let [r, e, s, f] = uids;
             std::fs::write(
                 dir.join("status"),
                 format!(
-                    "Name:\tfake\nState:\tS (sleeping)\nPid:\t{pid}\nUid:\t{uid}\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
+                    "Name:\tfake\nState:\tS (sleeping)\nPid:\t{pid}\nUid:\t{r}\t{e}\t{s}\t{f}\nGid:\t0\t0\t0\t0\n"
                 ),
             )
             .unwrap();
@@ -1967,6 +2201,59 @@ mod tests {
     }
 
     #[test]
+    fn a_port_another_group_wants_this_round_keeps_its_rule() {
+        let p = Procs::new("ports-shared");
+        p.listen(true, 40404, 501);
+        p.process(310, HOMEKIT, &[501]);
+        let ipt = FakeIptables::default();
+        let mut ports = p.ports(&["homekit", "dlna"]);
+        ports.round(&p.root, &ipt);
+        assert_eq!(ipt.ours(), rules(&[(40404, true)]));
+        // HomeKit moves, and upnpd starts on the port it left, in the same
+        // round: dlna's group held no rule last round, but its plan wants
+        // 40404 now, so the rule stays and dlna's group answers for it.
+        p.listen(true, 41414, 502);
+        p.process(310, HOMEKIT, &[502]);
+        p.process(320, UPNPD, &[501]);
+        let lines = ports.round(&p.root, &ipt);
+        for line in [
+            "ports homekit: tcp 40404 --syn: /usr/sbin/homekit left it; its rule stays, another group's too",
+            "ports dlna: tcp 40404 --syn: the rule was in place already",
+            "ports dlna: in place: tcp 40404 --syn, found as /usr/sbin/upnpd's",
+        ] {
+            assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
+        }
+        assert!(ipt.ran_like("iptables -D").is_empty());
+        assert_eq!(ipt.ours(), rules(&[(40404, true), (41414, true)]));
+        // upnpd moves on: its group takes the rule out, and the chain is
+        // listed again before any rule is called in place.
+        p.listen(true, 42424, 503);
+        p.process(320, UPNPD, &[503]);
+        let calls = ipt.ran().len();
+        let lines = ports.round(&p.root, &ipt);
+        assert!(
+            lines.contains(
+                &"ports dlna: tcp 40404 --syn: /usr/sbin/upnpd left it; its rule taken out"
+                    .to_owned()
+            ),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            ipt.ran()[calls..],
+            [
+                "iptables -L INPUT -n -v",
+                "iptables -D INPUT -p tcp --dport 40404 --syn ! -i lo -j REJECT",
+                "iptables -D INPUT -p tcp --dport 40404 --syn ! -i lo -j REJECT",
+                "iptables -L INPUT -n -v",
+                "iptables -L INPUT -n -v",
+                "iptables -I INPUT -p tcp --dport 42424 --syn ! -i lo -j REJECT",
+                "iptables -L INPUT -n -v",
+            ]
+        );
+        assert_eq!(ipt.ours(), rules(&[(41414, true), (42424, true)]));
+    }
+
+    #[test]
     fn a_moved_rule_that_wont_come_out_is_held_and_tried_again() {
         let p = Procs::new("ports-leaving");
         p.listen(true, 40404, 501);
@@ -1975,21 +2262,17 @@ mod tests {
         ipt.seed_others();
         let mut ports = p.ports(&["homekit"]);
         ports.round(&p.root, &ipt);
-        // HomeKit moves while the lock is held for each delete: once by
-        // lumend's spec, twice by the spec -S prints.
+        // HomeKit moves while every delete fails: by lumend's spec, then by
+        // the spec -S prints, which isn't tried again (not the lock).
         p.listen(true, 41414, 502);
         p.process(310, HOMEKIT, &[502]);
-        *ipt.busy.lock().unwrap() = 3;
+        *ipt.delete_fails.lock().unwrap() = true;
         let lines = ports.round(&p.root, &ipt);
-        let failed = lines
-            .iter()
-            .find(|l| l.starts_with("ports homekit: tcp 40404 --syn: /usr/sbin/homekit left it; "))
-            .unwrap_or_else(|| panic!("{lines:#?}"));
         assert!(
-            failed.contains("; FAILED to take its rule out (iptables -D INPUT ! -i lo -p tcp -m tcp --dport 40404 --tcp-flags FIN,SYN,RST,ACK SYN -j REJECT --reject-with icmp-port-unreachable failed: Another app is currently holding the xtables lock")
-                && failed.ends_with("; trying again each round"),
-            "{failed}"
+            lines.contains(&"ports homekit: tcp 40404 --syn: /usr/sbin/homekit left it; FAILED to take its rule out (iptables -D INPUT ! -i lo -p tcp -m tcp --dport 40404 --tcp-flags FIN,SYN,RST,ACK SYN -j REJECT --reject-with icmp-port-unreachable failed: iptables: Invalid argument. Run `dmesg' for more information.); trying again each round".to_owned()),
+            "{lines:#?}"
         );
+        assert_eq!(ipt.ran_like("iptables -D").len(), 2);
         assert_eq!(
             ports.status()[0],
             "ports homekit: in place: tcp 41414 --syn, found as /usr/sbin/homekit's; FAILED to take out tcp 40404 --syn: trying again each round"
@@ -1998,9 +2281,10 @@ mod tests {
         assert_eq!(ipt.ours(), rules(&[(40404, true), (41414, true)]));
         assert_eq!(noted_now(&p.root), rules(&[(40404, true), (41414, true)]));
         // The same next round: tried again, logged once.
-        *ipt.busy.lock().unwrap() = 3;
         assert!(ports.round(&p.root, &ipt).is_empty());
-        // The lock free, the next round takes it out.
+        assert_eq!(ipt.ran_like("iptables -D").len(), 4);
+        // Deletes working again, the next round takes it out.
+        *ipt.delete_fails.lock().unwrap() = false;
         let lines = ports.round(&p.root, &ipt);
         assert_eq!(
             lines,
@@ -2014,9 +2298,10 @@ mod tests {
         // A rule still leaving at the exit goes with the rest.
         p.listen(true, 42424, 503);
         p.process(310, HOMEKIT, &[503]);
-        *ipt.busy.lock().unwrap() = 3;
+        *ipt.delete_fails.lock().unwrap() = true;
         ports.round(&p.root, &ipt);
         assert_eq!(ipt.ours(), rules(&[(41414, true), (42424, true)]));
+        *ipt.delete_fails.lock().unwrap() = false;
         let lines = ports.remove(&p.root, &ipt);
         assert_eq!(
             lines,
@@ -2028,21 +2313,18 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_rule_its_spec_misses_goes_by_the_spec_iptables_prints() {
-        let p = Procs::new("ports-moved-hidden");
+    fn a_moved_rule_whose_first_delete_meets_the_lock_goes_by_the_spec_iptables_prints() {
+        let p = Procs::new("ports-moved-locked");
         p.listen(true, 40404, 501);
         p.process(310, HOMEKIT, &[501]);
         let ipt = FakeIptables::default();
-        // Listed as lumend's, taken over, but lumend's spec misses it.
-        ipt.seed_ours(rule(40404, true), true);
         let mut ports = p.ports(&["homekit"]);
-        let lines = ports.round(&p.root, &ipt);
-        assert_eq!(
-            lines[0],
-            "ports homekit: tcp 40404 --syn: the rule was in place already"
-        );
+        ports.round(&p.root, &ipt);
         p.listen(true, 41414, 502);
         p.process(310, HOMEKIT, &[502]);
+        // The delete by lumend's spec meets the lock, and isn't tried
+        // again: the listing after finds the rule, and -S its spec.
+        ipt.busy_once("iptables -D INPUT -p tcp --dport 40404 --syn");
         let lines = ports.round(&p.root, &ipt);
         assert!(
             lines.contains(
@@ -2052,9 +2334,43 @@ mod tests {
             "{lines:#?}"
         );
         assert_eq!(ipt.ours(), rules(&[(41414, true)]));
-        assert!(ipt.ran().contains(
-            &"iptables -D INPUT ! -i lo -p tcp -m tcp --dport 40404 --tcp-flags FIN,SYN,RST,ACK SYN -j REJECT --reject-with icmp-port-unreachable".to_owned()
-        ));
+        assert_eq!(
+            ipt.ran_like("iptables -D"),
+            [
+                "iptables -D INPUT -p tcp --dport 40404 --syn ! -i lo -j REJECT",
+                "iptables -D INPUT ! -i lo -p tcp -m tcp --dport 40404 --tcp-flags FIN,SYN,RST,ACK SYN -j REJECT --reject-with icmp-port-unreachable",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_other_syn_form_of_a_rule_goes_by_the_spec_iptables_prints() {
+        let p = Procs::new("ports-other-form");
+        let ipt = FakeIptables::default();
+        ipt.seed_others();
+        let mut ports = p.ports(&["gateway"]);
+        ports.round(&p.root, &ipt);
+        assert_eq!(ipt.ours(), rules(&[(3000, false), (3001, false)]));
+        // 3000's `--syn` form too, as a run that read the range otherwise
+        // would have left it: lumend's spec for 3000 doesn't name it.
+        ipt.seed_ours(rule(3000, true));
+        let lines = ports.remove(&p.root, &ipt);
+        assert_eq!(
+            lines,
+            ["ports: took out 3 rule(s) of lumend's: tcp 3000, 3000 --syn, 3001"]
+        );
+        assert!(ports.holds_none());
+        assert_eq!(ipt.specs(), [S1_SPEC, R4_SPEC]);
+        assert_eq!(
+            ipt.ran_like("iptables -D"),
+            [
+                "iptables -D INPUT -p tcp --dport 3000 ! -i lo -j REJECT",
+                "iptables -D INPUT -p tcp --dport 3000 ! -i lo -j REJECT",
+                "iptables -D INPUT -p tcp --dport 3001 ! -i lo -j REJECT",
+                "iptables -D INPUT -p tcp --dport 3001 ! -i lo -j REJECT",
+                "iptables -D INPUT ! -i lo -p tcp -m tcp --dport 3000 --tcp-flags FIN,SYN,RST,ACK SYN -j REJECT --reject-with icmp-port-unreachable",
+            ]
+        );
     }
 
     #[test]
@@ -2084,68 +2400,153 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_counts_only_under_its_holders_uid() {
+    fn a_socket_counts_only_under_one_of_its_holders_uids() {
         let p = Procs::new("ports-uid");
         // HomeKit run by uid 1000, holding a socket root's.
         p.listen(true, 40404, 501);
         p.process_as(310, HOMEKIT, 1000, &[501]);
-        assert_eq!(found(&p.root, HOMEKIT), Found::NoPort(1));
+        assert_eq!(
+            found(&p.root, HOMEKIT),
+            Found::NoPort(vec![Foreign {
+                port: 40404,
+                socket_uid: 0,
+                holders: vec![[1000; 4]],
+            }])
+        );
         let ipt = FakeIptables::default();
         let mut ports = p.ports(&["homekit"]);
         ports.round(&p.root, &ipt);
         assert!(ipt.ours().is_empty());
         assert_eq!(
             ports.status()[0],
-            "ports homekit: not found: /usr/sbin/homekit listens on no tcp port outside loopback under its own uid (1 socket(s) it holds are another uid's, none taken); no rule; looking again each round"
+            "ports homekit: not found: /usr/sbin/homekit listens on no tcp port outside loopback under one of its own uids; none taken of tcp 40404 (the socket's uid 0; held under uid 1000); no rule; looking again each round"
         );
+        // `lumend check` says the same, for TV step 2 to record.
+        assert!(
+            look(&p.root, &ipt).contains(&"ports homekit: not found: /usr/sbin/homekit listens on no tcp port outside loopback under one of its own uids; none taken of tcp 40404 (the socket's uid 0; held under uid 1000)".to_owned())
+        );
+        // Root's socket counts once root is one of its uids: here the
+        // effective one, as a setuid program's would be.
+        p.process_uids(310, HOMEKIT, [1000, 0, 1000, 1000], &[501]);
+        assert_eq!(found(&p.root, HOMEKIT), Found::Ports(vec![40404]));
         // Its own socket, under its own uid, counts.
         p.listen_as(true, 41414, 502, 1000);
         p.process_as(310, HOMEKIT, 1000, &[501, 502]);
         assert_eq!(found(&p.root, HOMEKIT), Found::Ports(vec![41414]));
-        // A process whose uid can't be read holds nothing.
+        // A process whose uids can't be read holds nothing.
         std::fs::remove_file(p.base.join("proc/310/status")).unwrap();
-        assert_eq!(found(&p.root, HOMEKIT), Found::NoPort(0));
+        assert_eq!(found(&p.root, HOMEKIT), Found::NoPort(vec![]));
     }
 
     #[test]
-    fn a_busy_lock_is_waited_out_once() {
+    fn only_the_xtables_lock_is_tried_again() {
+        // The words the M7 guard's tests and the fake use, as 1.6.0 says
+        // them with exit status 4; a status of 4 alone; then not the lock.
+        assert!(met_lock(
+            Some(4),
+            "Another app is currently holding the xtables lock."
+        ));
+        assert!(met_lock(Some(1), fake::LOCKED_SAID));
+        assert!(met_lock(None, fake::LOCKED_SAID));
+        assert!(met_lock(
+            Some(4),
+            "iptables: Resource temporarily unavailable."
+        ));
+        assert!(!met_lock(
+            Some(1),
+            "iptables: No chain/target/match by that name."
+        ));
+        assert!(!met_lock(None, ""));
+        let mut tries = 0;
+        let not_lock: Result<(), Fail> = retried(|| {
+            tries += 1;
+            Err(Fail {
+                said: "No chain/target/match by that name.".to_owned(),
+                locked: false,
+            })
+        });
+        assert_eq!(tries, 1);
+        assert_eq!(
+            not_lock.unwrap_err().to_string(),
+            "No chain/target/match by that name."
+        );
+        let mut tries = 0;
+        let lock_twice: Result<(), Fail> = retried(|| {
+            tries += 1;
+            Err(Fail {
+                said: format!("lock {tries}"),
+                locked: true,
+            })
+        });
+        assert_eq!(tries, 2);
+        assert_eq!(
+            lock_twice.unwrap_err().to_string(),
+            "lock 1; tried again a second later: lock 2"
+        );
+    }
+
+    #[test]
+    fn the_xtables_lock_is_waited_out_once_and_nothing_else_is() {
         let p = Procs::new("ports-busy");
         let ipt = FakeIptables::default();
         ipt.seed_others();
         let mut ports = p.ports(&["gateway"]);
         // An add that meets the lock is tried again.
-        *ipt.busy.lock().unwrap() = 1;
+        ipt.busy_once("iptables -I INPUT -p tcp --dport 3000 ");
         ports.round(&p.root, &ipt);
         assert_eq!(ipt.ours(), rules(&[(3000, false), (3001, false)]));
         assert_eq!(ports.status()[0], "ports gateway: in place: tcp 3000, 3001");
         assert_eq!(ipt.ran_like("iptables -I").len(), 3);
-        // Two collisions in a row at the exit leave nothing in: what the
-        // deletes by lumend's spec missed goes by the spec -S prints, and a
-        // delete that meets the lock again is tried again.
+        // An add that fails otherwise isn't: once each, then next round.
+        ipt.flush();
+        ipt.seed_others();
+        *ipt.add_fails.lock().unwrap() = true;
+        ports.round(&p.root, &ipt);
+        assert_eq!(ipt.ran_like("iptables -I").len(), 5);
+        *ipt.add_fails.lock().unwrap() = false;
+        ports.round(&p.root, &ipt);
+        assert_eq!(ipt.ours(), rules(&[(3000, false), (3001, false)]));
+        // The lock met three times in a row at the exit leaves nothing in:
+        // the deletes by lumend's spec aren't tried again, the listing
+        // after is, and what it shows goes by the spec -S prints.
         *ipt.busy.lock().unwrap() = 3;
+        let calls = ipt.ran().len();
         let lines = ports.remove(&p.root, &ipt);
         assert_eq!(
             lines,
             ["ports: took out 2 rule(s) of lumend's: tcp 3000, 3001"]
         );
+        assert_eq!(
+            ipt.ran()[calls..calls + 5],
+            [
+                "iptables -D INPUT -p tcp --dport 3000 ! -i lo -j REJECT",
+                "iptables -D INPUT -p tcp --dport 3001 ! -i lo -j REJECT",
+                "iptables -L INPUT -n -v",
+                "iptables -L INPUT -n -v",
+                "iptables -S INPUT",
+            ]
+        );
         assert!(ports.holds_none());
         assert_eq!(ipt.specs(), [S1_SPEC, R4_SPEC]);
         assert_eq!(ports.status()[0], "ports gateway: taken out");
-        // A lock held throughout: said, and held still.
+        // A lock held throughout: both tries said, and the rules held still.
         let mut ports = p.ports(&["gateway"]);
         ports.round(&p.root, &ipt);
         *ipt.busy.lock().unwrap() = 100;
         let lines = ports.remove(&p.root, &ipt);
-        assert_eq!(lines[0], "ports: took out no rule");
-        assert!(
-            lines[1].starts_with("ports: FAILED: still in INPUT: tcp 3000, 3001 (iptables -D INPUT ! -i lo -p tcp -m tcp --dport 3001 -j REJECT --reject-with icmp-port-unreachable failed: Another app"),
-            "{lines:#?}"
+        let locked = "iptables -L failed: Another app is currently holding the xtables lock. Perhaps you want to use the -w option?";
+        let both = format!("{locked}; tried again a second later: {locked}");
+        assert_eq!(
+            lines,
+            [
+                "ports: took out no rule".to_owned(),
+                format!("ports: not checked: {both}"),
+            ]
         );
         assert!(!ports.holds_none());
-        assert!(
-            ports.status()[0].starts_with("ports gateway: FAILED to take out tcp 3000, 3001 ("),
-            "{:?}",
-            ports.status()
+        assert_eq!(
+            ports.status()[0],
+            format!("ports gateway: FAILED to take out tcp 3000, 3001 (not checked: {both})")
         );
         assert_eq!(noted_now(&p.root), rules(&[(3000, false), (3001, false)]));
     }
@@ -2179,7 +2580,7 @@ mod tests {
     fn a_rule_in_place_already_is_taken_over_not_added_again() {
         let p = Procs::new("ports-taken");
         let ipt = FakeIptables::default();
-        ipt.seed_ours(rule(7000, false), false);
+        ipt.seed_ours(rule(7000, false));
         let mut ports = p.ports(&["airplay"]);
         let lines = ports.round(&p.root, &ipt);
         assert_eq!(
@@ -2269,13 +2670,30 @@ mod tests {
         ports.round(&p.root, &ipt);
         assert!(ipt.specs().is_empty(), "taken out: {:?}", ipt.specs());
         assert!(!ports.live());
-        assert!(
-            ports.status()[0]
-                .starts_with("ports gateway: FAILED, stopped: iptables took tcp 3000, 3001")
+        assert_eq!(
+            ports.status()[0],
+            "ports gateway: FAILED, stopped: iptables took tcp 3000, 3001 but INPUT's listing doesn't show it, so it would be added again each round; its rules taken out"
         );
         let adds = ipt.ran_like("iptables -I").len();
         assert!(ports.round(&p.root, &ipt).is_empty());
         assert_eq!(ipt.ran_like("iptables -I").len(), adds, "never added again");
+        // A rule that won't come out is said so, and left to the exit.
+        *ipt.delete_fails.lock().unwrap() = true;
+        let mut ports = p.ports(&["airplay"]);
+        ports.round(&p.root, &ipt);
+        assert!(!ports.live());
+        assert_eq!(
+            ports.status()[0],
+            "ports airplay: FAILED, stopped: iptables took tcp 7000 but INPUT's listing doesn't show it, so it would be added again each round; FAILED to take out tcp 7000 (iptables: Invalid argument. Run `dmesg' for more information.); the exit or `lumend undo ports` takes them out"
+        );
+        assert!(!ports.holds_none());
+        *ipt.delete_fails.lock().unwrap() = false;
+        assert_eq!(
+            ports.remove(&p.root, &ipt),
+            ["ports: took out 1 rule(s) of lumend's: tcp 7000"]
+        );
+        assert!(ports.holds_none());
+        assert!(ipt.specs().is_empty());
     }
 
     #[test]
@@ -2312,14 +2730,14 @@ mod tests {
             theirs,
             "REJECT     tcp  --  *      *       192.168.50.7         0.0.0.0/0            tcp dpt:3000 reject-with icmp-port-unreachable",
             "INPUT -s 192.168.50.7/32 -p tcp -m tcp --dport 3000 -j REJECT --reject-with icmp-port-unreachable",
-            false,
         );
-        ipt.seed_ours(rule(3000, false), false);
-        ipt.seed_ours(rule(3001, false), false);
-        ipt.seed_ours(rule(3001, false), false);
-        ipt.seed_ours(rule(7000, false), false);
-        // One that lists as lumend's but that its spec misses.
-        ipt.seed_ours(rule(7000, false), true);
+        ipt.seed_ours(rule(3000, false));
+        ipt.seed_ours(rule(3001, false));
+        ipt.seed_ours(rule(3001, false));
+        ipt.seed_ours(rule(7000, false));
+        ipt.seed_ours(rule(7000, false));
+        // The first delete of 7000 by lumend's spec meets the lock.
+        ipt.busy_once("iptables -D INPUT -p tcp --dport 7000 ! -i lo -j REJECT");
         // Another program's rule lands at the top between the listing and
         // the delete: a number would have shifted onto S1's rule.
         let late = Rule {
@@ -2330,7 +2748,6 @@ mod tests {
             spec: S1_SPEC.to_owned(),
             shown: shown(late),
             saved: saved_spec(late),
-            hidden: false,
         });
         let lines = undo(&p.root, &ipt);
         assert_eq!(ipt.specs(), [S1_SPEC, S1_SPEC, R4_SPEC, theirs]);
@@ -2338,8 +2755,8 @@ mod tests {
             lines.last().unwrap(),
             "ports: took out 5 rule(s) of lumend's: tcp 3000, 3001, 7000"
         );
-        // The hidden one went by the spec `-S` printed, after lumend's
-        // missed it; nothing went by number.
+        // Both copies of 7000 went by the spec `-S` printed, after the
+        // lock met lumend's; nothing went by number.
         let ran = ipt.ran();
         let by_saved = ran
             .iter()
@@ -2619,7 +3036,7 @@ mod tests {
         p.listen(true, 40404, 501);
         p.process(310, HOMEKIT, &[501]);
         let ipt = FakeIptables::default();
-        ipt.seed_ours(rule(40404, true), false);
+        ipt.seed_ours(rule(40404, true));
         let lines = look(&p.root, &ipt);
         for want in [
             "ports: the ephemeral range is 32768-60999; a rule for a port inside it matches --syn",

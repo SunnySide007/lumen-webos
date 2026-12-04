@@ -46,6 +46,8 @@ impl Program {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Output {
     pub success: bool,
+    /// Its exit status, if it exited rather than died of a signal.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -212,6 +214,7 @@ pub fn spawn(program: &Path, args: &[&str], timeout: Duration) -> Result<Output,
     }
     Ok(Output {
         success: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -383,6 +386,7 @@ pub mod fake {
                 prefix.to_owned(),
                 Output {
                     success,
+                    code: Some(if success { 0 } else { 1 }),
                     stdout: stdout.to_owned(),
                     stderr: String::new(),
                 },
