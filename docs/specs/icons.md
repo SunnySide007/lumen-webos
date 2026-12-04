@@ -73,11 +73,15 @@ same order:
    plain file of root's in a folder only root can reach, as the daemon's
    own lock is. So the daemon and a `lumend icons` never copy at once, the
    kernel lets the lock go with its holder however that ended, and nothing
-   in Lumen's folder can hold or wedge it. A copy that finds it held
-   answers `busy`. So does one that finds the old script copying: its
-   `lg-icons.lock` links to the PID of a live process whose command line
-   names `lumen-icons.sh`. (The script does not see `lumend`'s lock, so
-   while a build from before M5 runs, the two can still overlap.)
+   in Lumen's folder can hold or wedge it. The lock file is made new, or
+   used only if what is opened, never through a link, is a plain file of
+   root's with one name. A copy that finds it held answers `busy`. So does
+   one that finds the old script copying: its `lg-icons.lock` links to the
+   PID of a live process run by root (real and effective uid, from its
+   `status`) whose command line names `lumen-icons.sh`; another uid's
+   process at a PID a killed script left holds nothing. (The script does
+   not see `lumend`'s lock, so while a build from before M5 runs, the two
+   can still overlap.)
 3. **Puts back** a copy that one cut off mid-swap left as `lg-icons.old`.
 4. **Asks luna** itself, as root, for `listLaunchPoints`. A reply over
    4 MB, or without `"returnValue":true`, fails the copy and leaves the one
@@ -154,8 +158,10 @@ Only with the `icons` part on in `lumend.conf` and the kill switch off.
    list (below). An ask during a copy waits for it, and more than four
    waiting are refused with `error too-fast`. An ask within 30 s of a copy
    that worked gets `icons recent`, but only while Lumen's folder still
-   holds the copy; after a copy that failed, or one an install took away,
-   it starts a copy.
+   holds the copy; after one an install took away, it starts a copy. An
+   ask within 30 s of a copy that failed hears that failure again and
+   starts none, so asks can't make failing copies (a thread, a luna call,
+   a log line and a status rewrite each) every few seconds.
 4. **By hand**, `lumend icons` as root: a copy now, beside the daemon or
    without it. It waits up to 90 s for a copy under way, prints the answer,
    and exits 0 only for `changed` or `unchanged`. The bench runs it after
@@ -163,14 +169,22 @@ Only with the `icons` part on in `lumend.conf` and the kill switch off.
 
 Every copy is one at a time (the lock), and no two start within 5 s of each
 other, whatever came of the first: an ask inside those 5 s hears the last
-answer again, so one that keeps finding the lock held starts nothing. The
-answers are `changed <n> <m>`, `unchanged`, `busy`, `recent`,
-`failed <fault>` and `off` (`lumend-proto`). A copy goes to `lumend`'s
-status file and log, a busy one to the log only.
+answer again, so one that keeps finding the lock held starts nothing. If
+that answer was `changed` or `unchanged` but the copy has gone since (an
+install took it), the ask hears `busy` instead, so the shell asks again
+and that ask copies. A copy nobody asks for that the pace or a copy under
+way holds off (the bus's, or the one after the walk fixes the folders'
+modes) is kept, and starts once they allow. The answers are
+`changed <n> <m>`, `unchanged`, `busy`, `recent`, `failed <fault>` and
+`off` (`lumend-proto`). A copy goes to `lumend`'s status file and log, a
+busy one to the log only.
 
 When a copy the shell did not ask for (the walk's, the bus's) changes
 Lumen's folder, `lumend` tells the shell unasked, `icons changed <n> <m>`,
-over the connection that said `hello`.
+over the connection that said `hello`. When the walk finds a copy that
+`lumend` did not make where it last found none (a `lumend icons` by
+hand), it tells the shell `icons recent` the same way. Either way the
+shell lists again.
 
 ### How the shell asks, and lists again
 
@@ -180,10 +194,11 @@ when first asked, checks through the kernel (`SO_PEERCRED`) that root is at
 the other end, says `hello`, and keeps the connection; a lost one is made
 again at the next ask. A thread of its own does it all, so the home loop
 never waits. Every ask is answered once within its deadline (2 s for the
-connection and its `hello`, 60 s for `icons`): `lumend` absent, refusing,
-silent or speaking anything but the protocol is an answer too, an error.
-A connect that hangs (a `lumend` that stopped accepting) is left on its
-own thread, and asks fail at once until it ends.
+connect, then 2 s each for the `hello`'s write and its answer, so up to
+6 s; 60 s for `icons`): `lumend` absent, refusing, silent or speaking
+anything but the protocol is an answer too, an error. A connect that hangs
+(a `lumend` that stopped accepting) is left on its own thread, and asks
+fail at once until it ends.
 
 After its first list the launcher asks for `icons`. The answer goes to the
 log as `lumend icons: <answer>`, for example
@@ -194,13 +209,18 @@ copy), the launcher lists again on a thread of its own and logs
 `listed again: …`. If the answer said nothing of the copy (no `lumend`, a
 refusal, no answer in time, `busy`), it asks again 10 s later, then 30 s,
 then 90 s, and stops. `lumend`'s word of a copy made unasked
-(`lumend icons: changed, …, unasked`) makes a new list too; the launcher
-hears it at the home loop's next pass (a key, the clock's minute). The
-tiles then take the new list's icons by ID (`Home::set_icons`): nothing
-moves, no tile comes or goes, a tile the new list lacks keeps its launch
-parameters, and the log says `icons: <n> tiles took the new list's icons`.
-Without `lumend`, or with the `icons` or `link` part off, the tiles keep
-what the first list found.
+(`lumend icons: changed, …, unasked`, or `made moments ago, unasked`)
+makes a new list too; the launcher hears it at the home loop's next pass
+(a key, the clock's minute), and word that comes while a new list is on
+its way brings another after it. If the kept connection ends (`lumend`
+stopped or started again), nothing more comes unasked, so the launcher
+asks again 30 s later, which connects again, and every 30 s after while
+no `lumend` answers, ten asks at most; an answer then that says the copy
+is there brings a new list. The tiles then take the new list's icons by
+ID (`Home::set_icons`): nothing moves, no tile comes or goes, a tile the
+new list lacks keeps its launch parameters, and the log says
+`icons: <n> tiles took the new list's icons`. Without `lumend`, or with
+the `icons` or `link` part off, the tiles keep what the first list found.
 
 ### How the shell finds the copies
 
@@ -284,6 +304,10 @@ run on a TV.
 5. That the copy holds LG Home's icon,
    `lg-icons/usr/palm/applications/com.webos.app.home/assets/icon.png`,
    and that the LG Home tile draws it.
+6. That a `lumend` restart while the shell runs is followed, within about
+   30 s, by `lumend: connected` in the shell's log, and that a copy made
+   by hand after a failed one brings `made moments ago, unasked` and a new
+   list.
 
 ## Known limits
 
@@ -312,6 +336,10 @@ run on a TV.
   folder, not the other apps', the bus starts a copy only when it comes up,
   and the shell asks again only after an answer that said nothing of the
   copy (10, 30 and 90 s later).
+* A copy made by hand is told to the shell only through the walk, so with
+  the `modes` part off the shell does not hear of it until its next start.
+  A `lumend` that stays away for over five minutes after the connection
+  ended is not asked again either.
 * While the last good build is from before lumend copied, its
   `lumen-icons.sh` does not see `lumend`'s lock: `lumend` answers `busy`
   while a live script copies, but the script does not wait for `lumend`.

@@ -758,8 +758,9 @@ reads at most once in 5 s however often the panel opens, and calls any
 part it cannot read unknown. The panel says "Reading…" meanwhile, and
 "Can't read: no lumend" (or "not lumend", "lumend refused", "lumend
 unreachable", "no answer") if the socket is missing, root is not at its
-end, `lumend` refuses, the connect takes over 2 s, or no answer comes in
-30 s. The jailed shell can't read `/var/lib/lumen` itself.
+end, `lumend` refuses or its `hello` takes over 2 s, the connect takes
+over 2 s, or no answer comes in 30 s. The jailed shell can't read
+`/var/lib/lumen` itself.
 Until M5 the read was a script, `lumen-privacy-read.sh`, that the shell
 had Homebrew Channel's `exec` run as root from Lumen's folder, which LG's
 developer mode makes 0777 at every boot (icons.md, "Who copies").
