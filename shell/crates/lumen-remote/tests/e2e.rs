@@ -71,6 +71,11 @@ impl Drop for Server {
 }
 
 fn start(name: &str, cert: &str, allow: &str) -> Server {
+    start_with(name, cert, allow, |_| {})
+}
+
+/// As `start`, with `more` given the command before it runs.
+fn start_with(name: &str, cert: &str, allow: &str, more: impl FnOnce(&mut Command)) -> Server {
     let dir = std::env::temp_dir().join(format!("lumen-remote-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("web/assets")).unwrap();
@@ -128,6 +133,7 @@ fn start(name: &str, cert: &str, allow: &str) -> Server {
     if !is_root() {
         cmd.arg("--no-drop");
     }
+    more(&mut cmd);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -815,4 +821,44 @@ fn drops_root_before_it_serves() {
             .lines()
             .any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"))
     );
+}
+
+#[test]
+fn closes_the_descriptors_it_inherited() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // A pipe's write end, handed to lumen-remote as descriptor 200 without
+    // close-on-exec, as a careless parent might. Once it serves, the read
+    // end must see the end: neither it nor lumen-ctl, its child, holds it.
+    // (/proc/PID/fd would say too, but not to root without CAP_SYS_PTRACE
+    // once the server is not dumpable.)
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let s = start_with("inherited", "server", "127.0.0.0/8", move |cmd| {
+        // SAFETY: the closure runs in the child between fork and exec and
+        // calls only dup2, which is async-signal-safe and allocates
+        // nothing, and on failure reads errno through last_os_error, which
+        // allocates nothing either. `fd` is open in the parent until after
+        // the spawn; dup2's copy is not close-on-exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(fd, 200) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    drop(writer);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = tx.send(reader.read_to_end(&mut rest).map(|_| rest.len()));
+    });
+    let read = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("lumen-remote still holds a descriptor it inherited");
+    assert_eq!(read.unwrap(), 0);
+    // It still serves.
+    assert_eq!(get(s.port, "/", None).status, 200);
 }

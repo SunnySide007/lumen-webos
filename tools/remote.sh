@@ -44,8 +44,14 @@
 #                              such as 192.168.86.0/24. Needs install first
 #   tools/remote.sh web start  reject tcp 8443 from outside the home network
 #                              with an INPUT rule, then start lumen-remote,
-#                              by hand: it lasts until web stop or a reboot
-#   tools/remote.sh web stop   stop it and take the rule out
+#                              by hand: it lasts until web stop or a reboot.
+#                              profiles/remote/web-start.sh checks the kill
+#                              switch and that the binary is root's alone,
+#                              then runs lumen-remote start on the TV
+#   tools/remote.sh web stop   stop it and take the rule out:
+#                              profiles/remote/web-stop.sh runs lumen-remote
+#                              stop, then does the same in sh, so it works
+#                              with a broken binary too
 #   tools/remote.sh web status is it running, and the rule (also in status)
 #
 # remove also stops lumen-remote and deletes what web install copied.
@@ -326,7 +332,7 @@ rm -rf web.old; if [ -d web ]; then mv web web.old; fi; mv web.new web; rm -rf w
 echo \"copied the page: \$(find web -type f | wc -l | tr -d ' ') files\"" </dev/null
 
     {
-        echo "# Written by tools/remote.sh web install; web-start.sh reads it."
+        echo "# Written by tools/remote.sh web install; lumen-remote start reads it."
         echo "listen $ip:8443"
         echo "allow $allow"
         sed -n 's/^[A-Z]*:/name /p' "$CA_DIR/names"

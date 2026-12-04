@@ -5,6 +5,9 @@
 //!
 //! In order, before it reads anything from the network:
 //!
+//! 0. closes every descriptor above stderr it inherited (`sys::
+//!    close_inherited`), so none reaches the jail, the dropped user or
+//!    lumen-ctl;
 //! 1. reads its certificate, its key and the whole front-end into memory;
 //! 2. binds its port;
 //! 3. starts lumen-ctl as root, over a socket pair (its stdin and stdout);
@@ -14,6 +17,10 @@
 //! Then one thread serves everything from `poll` (`server.rs`). When
 //! lumen-ctl ends, lumen-remote ends; when lumen-remote ends, lumen-ctl
 //! reads the end of its stdin and ends too.
+//!
+//! `lumen-remote start` and `stop`, as root on the TV, start and stop the
+//! server by hand, with its INPUT rule (`manage`): profiles/remote/
+//! web-start.sh and web-stop.sh run them.
 
 #![deny(unsafe_code)]
 
@@ -21,6 +28,7 @@ mod args;
 mod http;
 mod hub;
 mod log;
+mod manage;
 mod server;
 #[allow(unsafe_code)]
 mod sys;
@@ -127,6 +135,7 @@ fn start_ctl(a: &Args) -> Result<UnixStream, String> {
 }
 
 fn run(a: Args) -> Result<u8, String> {
+    sys::close_inherited();
     sys::read_auxv();
     let root = sys::euid() == 0;
     if root && a.no_drop {
@@ -185,6 +194,19 @@ fn run(a: Args) -> Result<u8, String> {
     Ok(server::run(cfg, listener, ctl, &mut log))
 }
 
+/// `start` or `stop`, on the TV, as root.
+fn as_root(what: &str, command: fn(&mut dyn manage::Os) -> u8) -> ExitCode {
+    if let Err(e) = sys::default_sigchld() {
+        eprintln!("lumen-remote {what}: SIGCHLD: {e}");
+        return ExitCode::from(1);
+    }
+    if sys::euid() != 0 {
+        eprintln!("lumen-remote {what}: root only");
+        return ExitCode::from(1);
+    }
+    ExitCode::from(command(&mut manage::tv::Tv::default()))
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match args::parse(&argv) {
@@ -192,6 +214,8 @@ fn main() -> ExitCode {
             print!("{}", args::USAGE);
             ExitCode::SUCCESS
         }
+        Ok(Parsed::Start) => as_root("start", manage::start),
+        Ok(Parsed::Stop) => as_root("stop", manage::stop),
         Ok(Parsed::Run(a)) => match run(*a) {
             Ok(code) => ExitCode::from(code),
             Err(e) => {
