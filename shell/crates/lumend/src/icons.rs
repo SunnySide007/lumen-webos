@@ -18,8 +18,8 @@
 //! 2. One copy at a time: an `flock` on `icons.lock` in lumend's own
 //!    folder, so the daemon and a `lumend icons` never copy at once, and
 //!    the kernel drops it with its holder. While the old script copies
-//!    (its `lg-icons.lock` names a live `lumen-icons.sh`, as an IPK from
-//!    before M5 still runs it), lumend's copy answers busy.
+//!    (its `lg-icons.lock` names a live `lumen-icons.sh` run by root, as an
+//!    IPK from before M5 still runs it), lumend's copy answers busy.
 //! 3. A copy cut off between the swap's two renames is put back.
 //! 4. `listLaunchPoints`, asked by lumend itself, at most 4 MB, with
 //!    `returnValue: true`.
@@ -324,16 +324,24 @@ fn lock(root: &Root, me: u32) -> Result<Option<File>, Failure> {
     let dir = Dir::open_path(&root.path(DIR)).map_err(|e| io(format!("{DIR}: {e}")))?;
     check_private(&dir.meta().map_err(io)?, me, DIR).map_err(io)?;
     let name = OsStr::new(ICONS_LOCK_NAME);
-    let file = match dir.stat_opt(name).map_err(io)? {
-        None => dir.create(name, 0o600).or_else(|_| dir.open_rw(name)),
-        Some(m) if m.is_file() && m.uid == me && m.nlink == 1 => dir.open_rw(name),
-        Some(_) => {
-            return Err(io(format!(
-                "{ICONS_LOCK_NAME} is not a plain file of root's"
-            )));
+    let file = match dir.create(name, 0o600) {
+        Ok(file) => file,
+        // An earlier copy's: used only if what was opened, never through a
+        // link, is a plain file of root's alone.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = dir
+                .open_rw(name)
+                .map_err(|e| io(format!("{ICONS_LOCK_NAME}: {e}")))?;
+            let meta = file.metadata().map_err(io)?;
+            if meta.uid() != me || meta.nlink() != 1 {
+                return Err(io(format!(
+                    "{ICONS_LOCK_NAME} is not a plain file of root's"
+                )));
+            }
+            file
         }
-    }
-    .map_err(io)?;
+        Err(e) => return Err(io(format!("making {ICONS_LOCK_NAME}: {e}"))),
+    };
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -342,19 +350,39 @@ fn lock(root: &Root, me: u32) -> Result<Option<File>, Failure> {
 }
 
 /// Whether the old script, `lumen-icons.sh`, copies now: its lock, a link
-/// to its pid in Lumen's folder, names a live process whose command line
-/// names it. An IPK from before M5 still ships and runs it (the bench's
-/// last good build), so lumend's copy waits its turn. Anything else there
-/// is left alone: it holds nothing of lumend's.
-fn script_copies(app: &Dir) -> bool {
+/// to its pid in Lumen's folder, names a live process of root's (`me`)
+/// whose command line names it. An IPK from before M5 still ships and runs
+/// it as root (the bench's last good build), so lumend's copy waits its
+/// turn. Anything else there is left alone: it holds nothing of lumend's,
+/// and a lock a killed script left can't let another uid's process, given
+/// that pid, keep every copy busy.
+fn script_copies(app: &Dir, me: u32) -> bool {
     let Ok(target) = app.readlink(OsStr::new(LOCK)) else {
         return false;
     };
     let pid = target.to_string_lossy();
     !pid.is_empty()
         && pid.bytes().all(|b| b.is_ascii_digit())
+        && runs_as(&pid, me)
         && std::fs::read(format!("/proc/{pid}/cmdline"))
             .is_ok_and(|raw| String::from_utf8_lossy(&raw).contains("lumen-icons.sh"))
+}
+
+/// Whether process `pid` runs as `uid`, real and effective, by its
+/// `status`: the owner of `/proc/<pid>` would not do, as a process that
+/// makes itself undumpable shows there as root's.
+fn runs_as(pid: &str, uid: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .is_some_and(|ids| {
+            let ids: Vec<&str> = ids.split_whitespace().collect();
+            let want = uid.to_string();
+            ids.len() >= 2 && ids[0] == want && ids[1] == want
+        })
 }
 
 /// What every run leaves tidy: the scratch folders gone, and the old copy
@@ -467,7 +495,7 @@ pub fn copy(root: &Root, bus: &dyn Bus) -> Result<Icons, Failure> {
     let Some(_lock) = lock(root, me)? else {
         return Ok(Icons::Busy);
     };
-    if script_copies(&app) {
+    if script_copies(&app, me) {
         return Ok(Icons::Busy);
     }
     let result = copy_locked(root, bus, &app, me);
@@ -956,10 +984,28 @@ mod tests {
             0o600
         );
         assert!(lock(&tv.root, me).unwrap().is_some(), "released");
-        // A lock file that isn't a plain file of root's is no lock at all.
+        // A lock file that isn't a plain file of root's alone is no lock at
+        // all: a link, a second name for it, another uid's.
+        let refused = || {
+            let err = tv.run().unwrap_err();
+            assert_eq!(err.0, IconsFault::Io, "{err:?}");
+            assert!(err.1.contains(ICONS_LOCK_NAME), "{err:?}");
+        };
+        let other = tv.root.path(&format!("{DIR}/other"));
+        std::fs::hard_link(&file, &other).unwrap();
+        refused();
+        std::fs::remove_file(&other).unwrap();
+        assert!(tv.run().is_ok(), "one name again");
+        if me == 0 {
+            std::os::unix::fs::chown(&file, Some(5727), None).unwrap();
+            refused();
+        }
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("elsewhere", &file).unwrap();
-        assert_eq!(tv.run().unwrap_err().0, IconsFault::Io);
+        refused();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused();
     }
 
     #[test]
@@ -977,22 +1023,42 @@ mod tests {
         std::os::unix::fs::symlink(std::process::id().to_string(), tv.app().join(LOCK)).unwrap();
         assert!(tv.run().is_ok());
         std::fs::remove_file(tv.app().join(LOCK)).unwrap();
-        // A live run of the old script: lumend waits its turn.
-        let Ok(mut script) = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 5", "lumen-icons.sh"])
-            .spawn()
-        else {
+        // A process named as the script, `$0`, kept a shell of its own by
+        // the `:` after the sleep (a shell may exec a lone last command,
+        // which would take the name away), run as `uid`.
+        let script = |uid: Option<u32>| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 5; :", "lumen-icons.sh"]);
+            if let Some(uid) = uid {
+                std::os::unix::process::CommandExt::uid(&mut cmd, uid);
+            }
+            cmd.spawn().ok()
+        };
+        let run_beside = |child: &mut std::process::Child| {
+            let lock = tv.app().join(LOCK);
+            std::os::unix::fs::symlink(child.id().to_string(), &lock).unwrap();
+            let result = tv.run();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                std::fs::symlink_metadata(&lock).is_ok(),
+                "the script's lock is not lumend's to remove"
+            );
+            std::fs::remove_file(&lock).unwrap();
+            result
+        };
+        // Another uid's process at the pid a killed script's lock names:
+        // no wait.
+        if crate::sys::os::euid() == 0
+            && let Some(mut other) = script(Some(5727))
+        {
+            assert!(run_beside(&mut other).is_ok());
+        }
+        // A live run of the old script, root's: lumend waits its turn.
+        let Some(mut live) = script(None) else {
             return;
         };
-        std::os::unix::fs::symlink(script.id().to_string(), tv.app().join(LOCK)).unwrap();
-        let waited = tv.run();
-        let _ = script.kill();
-        let _ = script.wait();
-        assert_eq!(waited, Ok(Icons::Busy));
-        assert!(
-            std::fs::symlink_metadata(tv.app().join(LOCK)).is_ok(),
-            "the script's lock is not lumend's to remove"
-        );
+        assert_eq!(run_beside(&mut live), Ok(Icons::Busy));
     }
 
     #[test]
