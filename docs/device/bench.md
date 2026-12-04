@@ -255,7 +255,11 @@ one that says none beside others that say one), and `check` refuses a
 summary whose platform differs from the baseline's, or that either one
 lacks, or an older summary that joined two (`sdl,wayland`). A refusal is
 one line, `not comparable: <why>`, in place of the table, with its own
-exit status, 7, where a failed limit is 1 and a pass 0. Why: on the B9 the
+exit status, 7, where a failed limit is 1 and a pass 0; a missing report
+folder, summary or baseline, or one that does not read as JSON, is 2.
+`run`, `front` and `apps` whose runs are of two platforms stop with exit 7
+and write no `summary.json` (the summary goes through `summary.json.new`,
+so a refused one leaves no empty file for a later gate). Why: on the B9 the
 same build read 17.00 ms on the Wayland path and 16.70 ms on SDL
 (2026-11-10, "Measured" below), so Wayland's average sits right at SDL's
 limit of 16.70 + 0.3 ms, and a gate across the two paths says nothing about
@@ -274,8 +278,21 @@ no summary. A run's numbers come from its saved `run<N>-stats.txt`
 `run<N>-play.jsonl` and `run<N>-proc.txt`; a trip's from its log, the
 robot's press in `front<N>-home.jsonl` or `home-*.jsonl`, and the platform
 from `start.log` (an `apps` report from before M4 has none, so it stays
-without one). A rerun that finds runs of two platforms writes no summary
+without one). A rerun that finds runs of two platforms writes nothing
 (exit 7).
+
+A rerun is only for a report the bench finished: its `bench.log` ends
+`done (exit 0)`. A report that stopped early (exit 1, 3, 4 or 6) keeps the
+runs before the stop and has no summary, and a summary of those alone
+would pass a gate the bench never reached, so the rerun refuses it (exit
+2) and writes nothing. A `bench.log` without that last line (a bench that
+was killed) is taken only if every run, trip or press its `run.txt` planned
+(`runs N`, `N Home presses`, or two presses for each of `apps`) saved its
+logs. A planned one with no logs counts in the summary's `runs` and is
+named in its `missing`, so the "measured" row fails. Each file the rerun
+replaces, `summary.json` and the `run<N>.json`, `front<N>.json` or
+`home-*.json`, is kept the first time as `<name>.before-rerun`; a later
+rerun keeps that copy, the bench's own.
 
 The limits are the plan's, and M4's, to be tuned once the noise between
 runs is known:
@@ -283,6 +300,7 @@ runs is known:
 | Pattern | Limit | Allowed |
 |---|---|---|
 | `run` | Average frame while moving | at most the baseline + 0.3 ms, and at most 17.2 ms |
+| `run` | Runs measured (an average frame for each) | every one |
 | `run` | Vsyncs skipped per 10 s of motion | at most max(12, 1.5 × the baseline's) |
 | `run` | Start-up to the first frame | at most 600 ms |
 | `run` | RSS after 5 min settled | at most the baseline + 5 MB |
@@ -295,13 +313,16 @@ runs is known:
 Where M4's limits come from (all on the B9, OLED55B9PUA, firmware
 05.50.00, with the robot's 180 ms hold, "Measured" below):
 
-* **Target 5** read 216 to 229 ms after each app on SDL (`apps`,
-  2026-11-08), 194 to 229 ms with `lumend`'s hidden shell on Wayland, and
-  192 to 230 ms coming back in front (2026-11-10): 12 to 50 ms after the
-  release. The first press after a hidden start was the slowest (222 and
-  229 ms, against 194 to 198 ms after), so a baseline + 30 ms passes that
-  spread; 250 ms is the hold plus 70 ms after the release, 20 ms above the
-  slowest press seen. A press not measured fails, as any number does.
+* **Target 5**, single presses: 216 to 229 ms after each app on SDL
+  (`apps`, 2026-11-08), 194 to 229 ms with `lumend`'s hidden shell on
+  Wayland, and 192 to 201 ms coming back in front at 57c4831 (2026-11-10):
+  12 to 49 ms after the release. The fix table below gives medians of
+  three trips instead, 194 to 230 ms. The first press after a hidden start
+  was the slowest (222 and 229 ms, against 194 to 198 ms after), so a
+  baseline + 30 ms passes that spread; 250 ms is the hold plus 70 ms after
+  the release, 21 ms above the slowest single press (229 ms) and 20 ms
+  above the slowest median (b98f274's 230 ms). A press not measured fails,
+  as any number does.
 * **Coming back in front** at a433623 (merged): 2 vsyncs skipped in the
   fade and at most one slow frame; 50e27b6 read 1 and none. Before the fix
   the fade skipped a median of 8 or 9 vsyncs (7 to 10 a trip), with 3 or 4

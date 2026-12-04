@@ -283,7 +283,8 @@ EOF
 # A summary or baseline of the run pattern: platform, average frame,
 # skipped per 10 s, start-up.
 summary() {
-    printf '{"platform": "%s", "avg_frame_ms": %s, "skipped_per_10s": %s, "startup_ms": %s}\n' "$@"
+    printf '{"platform": "%s", "runs": 1, "avg_frame_ms": %s, "avg_frame_ms_all": [%s], "skipped_per_10s": %s, "startup_ms": %s}\n' \
+        "$1" "$2" "$2" "$3" "$4"
 }
 
 @test "gate passes, fails, or says the two do not compare, each with its own status" {
@@ -318,6 +319,8 @@ bursts (drew ... idle): 40, 2600 frames, 44.2 s
   per 10 s         1.30 over 44.2 s of motion
 EOF
     echo '[1794287600.540] start: wayland 41, gl 95, renderer 130, assets 310, apps 360, first frame 440 ms' >"$TMP/report/run1.log"
+    printf 'name run\nruns 1\n' >"$TMP/report/run.txt"
+    printf '21:48:02Z run 1 of 1\n21:49:30Z done (exit 0)\n' >"$TMP/report/bench.log"
     # Its summary from before M4 said no platform.
     echo '{"runs": 1, "avg_frame_ms": 17.0}' >"$TMP/report/summary.json"
     summary wayland 16.95 1.00 450 >"$TMP/base.json"
@@ -325,16 +328,43 @@ EOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"rerun: 1 of the run pattern, platform wayland: run1.json and summary.json written"* ]]
     [[ "$output" == *"| start-up (ms) | 440.00 | 600.00 | pass |"* ]]
+    [[ "$output" == *"| runs measured | 1 of 1 | all | pass |"* ]]
     grep -q '"platform": "wayland"' "$TMP/report/summary.json"
     grep -q '"startup_ms": 440.0' "$TMP/report/run1.json"
+    # The summary it replaced is kept.
+    grep -q '"avg_frame_ms": 17.0}' "$TMP/report/summary.json.before-rerun"
     # No saved logs: nothing to make, and no gate.
     mkdir "$TMP/empty"
     run sh "$BENCH" gate --rerun "$TMP/empty" "$TMP/base.json"
     [ "$status" -eq 2 ]
     [[ "$output" == *"no saved logs"* ]]
     run sh "$BENCH" gate "$TMP/none"
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 2 ]
     [[ "$output" == *"no report folder"* ]]
+}
+
+@test "gate --rerun leaves a report the bench did not finish alone" {
+    mkdir "$TMP/report"
+    printf 'bursts (drew ... idle): 40, 2600 frames, 44.2 s\n  average frame    17.00 ms (58.8 fps)\n' >"$TMP/report/run1-stats.txt"
+    echo '[1794287600.540] start: wayland 41, gl 95, renderer 130, assets 310, apps 360, first frame 440 ms' >"$TMP/report/run1.log"
+    printf 'name run\nruns 3\n' >"$TMP/report/run.txt"
+    # An automatic undo at run 2: the bench made no summary.
+    printf '21:48:02Z run 2 of 3\n21:49:30Z AUTOMATIC UNDO\n21:49:50Z done (exit 4)\n' >"$TMP/report/bench.log"
+    summary wayland 16.95 1.00 450 >"$TMP/base.json"
+    run sh "$BENCH" gate --rerun "$TMP/report" "$TMP/base.json"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *'bench.log ends `done (exit 4)`: the bench stopped early'* ]]
+    [ ! -e "$TMP/report/summary.json" ]
+    [ ! -e "$TMP/report/run1.json" ]
+}
+
+@test "a summary that does not read is exit 2, not a failed limit" {
+    mkdir "$TMP/report"
+    : >"$TMP/report/summary.json"
+    summary wayland 16.95 1.00 450 >"$TMP/base.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/base.json"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"summary.json: Expecting value"* ]]
 }
 
 @test "gate takes the baseline of the summary's pattern" {
@@ -344,7 +374,7 @@ EOF
     mkdir "$TMP/report"
     echo '{"pattern": "front", "platform": "wayland"}' >"$TMP/report/summary.json"
     run sh "$BENCH" gate "$TMP/report"
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 2 ]
     [[ "$output" == *"no baseline: "*"/tools/out/bench/baseline-front.json" ]]
     echo '{"pattern": "apps", "platform": "wayland"}' >"$TMP/report/summary.json"
     run sh "$BENCH" gate "$TMP/report"

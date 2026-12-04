@@ -16,7 +16,10 @@
 #                                      up to MIN minutes (default 720)
 #   tools/bench.sh last-good [COMMIT]  make tools/out/bench/last-good/ from
 #                                      the build installed on the TV now
-#   tools/bench.sh run [options]       measure a build
+#   tools/bench.sh run [options]       measure a build, then the gate against
+#                                      tools/out/bench/baseline.json; exit 7
+#                                      when the runs are of more than one
+#                                      platform (no summary.json, no gate)
 #       --ipk FILE      install this build first (default: what is installed)
 #       --params JSON   launch parameters, such as '{"look":"plain"}'
 #       --runs N        how many runs (default 3)
@@ -67,10 +70,15 @@
 #                                      pattern in tools/out/bench/:
 #                                      baseline.json (run), baseline-front.json
 #                                      or baseline-apps.json; exit 0 pass, 1 a
-#                                      limit failed, 7 not comparable (another
-#                                      platform or pattern, or none said);
-#                                      --rerun first makes DIR's run<N>.json
-#                                      and summary.json again from its logs
+#                                      limit failed, 2 no report folder, no
+#                                      summary.json or no baseline (or one
+#                                      that does not read), 7 not comparable
+#                                      (another platform or pattern, or none
+#                                      said); --rerun first makes DIR's
+#                                      run<N>.json and summary.json again from
+#                                      its logs, only for a report the bench
+#                                      finished (exit 2 if not), keeping the
+#                                      old files as *.before-rerun
 #   tools/bench.sh with-lock CMD ...   run CMD holding the TV lock (for TV jobs
 #                                      outside bench.sh, such as a Guard trial)
 #
@@ -90,6 +98,11 @@
 # frame window from the log's own first and last key. A real remote press
 # stops it (exit 3); the last good build goes back and the shell is
 # relaunched plainly, so the screensaver is LG's again.
+#
+# run, front and apps end with the gate; its verdict (pass, FAIL, not
+# comparable) is in bench.log and gate.md, not the exit status. They exit
+# 7 when their runs are of more than one platform: gate.py combine makes
+# no summary.json, so there is no gate.
 #
 # Reports go to tools/out/bench/<UTC stamp>-<name>/: the logs, frame-stats
 # output, the robot's lines, the screenshots, run<N>.json, summary.json and
@@ -587,15 +600,8 @@ cmd_run() {
         i=$((i + 1))
     done
     set -- "$OUT"/run[0-9].json
-    "$PY" -I "$BENCH/gate.py" combine "$@" >"$OUT/summary.json"
-    if [ -f "$OUTROOT/baseline.json" ]; then
-        set +e
-        "$PY" -I "$BENCH/gate.py" check "$OUT/summary.json" "$OUTROOT/baseline.json" >"$OUT/gate.md"
-        gated=$?
-        set -e
-        say "gate: $([ "$gated" = 0 ] && echo pass || echo FAIL)"
-        cat "$OUT/gate.md"
-    fi
+    summarize "$OUT" "$PY" -I "$BENCH/gate.py" combine "$@"
+    gate_report "$OUT" "$OUTROOT/baseline.json"
 }
 
 # One robot Home press with $1 in front: target 5 into $OUT/apps.tsv.
@@ -771,7 +777,7 @@ cmd_front() {
     esac
     # The trips' logs start at the press; the platform is the start's.
     set -- "$OUT"/front[0-9].json
-    "$PY" -I "$BENCH/front.py" combine --start "$OUT/start.log" "$@" >"$OUT/summary.json"
+    summarize "$OUT" "$PY" -I "$BENCH/front.py" combine --start "$OUT/start.log" "$@"
     grep -E '^  "(complete|platform|runs|target5_ms|fade_frames|fade_ms|fade_avg_ms|fade_worst_ms|fade_skipped|skipped|slow_frames|worst_submit_ms|hero_decode_ms|hero_upload_ms)"' "$OUT/summary.json"
     gate_report "$OUT" "$OUTROOT/baseline-front.json"
 }
@@ -861,7 +867,7 @@ cmd_apps() {
     cat "$OUT/apps.tsv"
     # Every press made a home-*.json, a failed one too (home_from).
     set -- "$OUT"/home-*.json
-    "$PY" -I "$BENCH/gate.py" combine --pattern apps --start "$OUT/start.log" "$@" >"$OUT/summary.json"
+    summarize "$OUT" "$PY" -I "$BENCH/gate.py" combine --pattern apps --start "$OUT/start.log" "$@"
     grep -E '^  "(platform|runs|target5_ms|shell_ms)"' "$OUT/summary.json"
     gate_report "$OUT" "$OUTROOT/baseline-apps.json"
 }
@@ -977,24 +983,47 @@ baseline_name() {
     esac
 }
 
-# The gate at the end of front and apps: $1/summary.json against $2, the
-# table (or why the two do not compare) into $1/gate.md. With no baseline
-# yet it says so; the report's summary.json is the first one.
+# $1/summary.json from the command after it, through summary.json.new: a
+# combine that refuses (exit 7, runs of more than one platform) leaves no
+# summary.json, empty or old, and the bench stops with its status.
+summarize() {
+    into=$1
+    shift
+    "$@" >"$into/summary.json.new" || {
+        r=$?
+        rm -f "$into/summary.json.new"
+        say "no summary.json: the runs make none (exit $r), so no gate"
+        exit "$r"
+    }
+    mv "$into/summary.json.new" "$into/summary.json"
+}
+
+# The gate at the end of run, front and apps: $1/summary.json against $2,
+# the table (or why the two do not compare, or do not read) into
+# $1/gate.md. With no baseline yet it says so; the report's summary.json
+# is the first one.
 gate_report() {
     if [ ! -f "$2" ]; then
         say "gate: no baseline yet (${2#"$ROOT"/})"
         return 0
     fi
     set +e
-    "$PY" -I "$BENCH/gate.py" check "$1/summary.json" "$2" >"$1/gate.md"
+    "$PY" -I "$BENCH/gate.py" check "$1/summary.json" "$2" >"$1/gate.md" 2>&1
     gated=$?
     set -e
     case $gated in
         0) say "gate: pass" ;;
+        1) say "gate: FAIL" ;;
         7) say "gate: not comparable" ;;
-        *) say "gate: FAIL" ;;
+        *) say "gate: not run: the summary or the baseline does not read (exit $gated)" ;;
     esac
     cat "$1/gate.md"
+}
+
+# The gate's own errors exit 2, as gate.py's do: 1 is a limit that failed.
+gate_die() {
+    echo "bench.sh: $*" >&2
+    exit 2
 }
 
 cmd_gate() {
@@ -1004,13 +1033,13 @@ cmd_gate() {
         shift
     fi
     dir=${1:-}
-    [ -d "$dir" ] || die "gate [--rerun] DIR [BASE]: no report folder ${dir:-given}"
+    [ -d "$dir" ] || gate_die "gate [--rerun] DIR [BASE]: no report folder ${dir:-given}"
     if [ "$rerun" = 1 ]; then
         "$PY" -I "$BENCH/gate.py" rerun "$dir" || exit $?
     fi
-    [ -f "$dir/summary.json" ] || die "no summary.json in $dir"
+    [ -f "$dir/summary.json" ] || gate_die "no summary.json in $dir"
     base=${2:-$OUTROOT/$(baseline_name "$dir/summary.json")}
-    [ -f "$base" ] || die "no baseline: $base"
+    [ -f "$base" ] || gate_die "no baseline: $base"
     "$PY" -I "$BENCH/gate.py" check "$dir/summary.json" "$base"
 }
 

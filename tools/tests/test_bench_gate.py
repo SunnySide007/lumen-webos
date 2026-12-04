@@ -236,7 +236,8 @@ class Gate(unittest.TestCase):
     BASE = {'avg_frame_ms': 16.88, 'skipped_per_10s': 4.7, 'startup_ms': 540, 'rss_kb': 60000}
 
     def test_the_handoffs_limits(self):
-        good = {'avg_frame_ms': 17.1, 'skipped_per_10s': 12.0, 'startup_ms': 600, 'rss_kb': 65120}
+        good = {'runs': 3, 'avg_frame_ms': 17.1, 'avg_frame_ms_all': [17.0, 17.1, 17.15],
+                'skipped_per_10s': 12.0, 'startup_ms': 600, 'rss_kb': 65120}
         rows = gate.check(good, self.BASE)
         self.assertTrue(all(ok for *_, ok in rows), rows)
         limits = {name: limit for name, _, limit, _ in rows}
@@ -265,6 +266,16 @@ class Gate(unittest.TestCase):
         self.assertFalse(rows['RSS after 5 min (kB)'])
         rows = {name: ok for name, _, _, ok in gate.check(dict(settled, rss_kb=61000), {})}
         self.assertFalse(rows['RSS after 5 min (kB)'], 'no baseline RSS')
+
+    def test_every_run_measured(self):
+        good = {'runs': 3, 'avg_frame_ms': 16.9, 'avg_frame_ms_all': [16.9, 16.8, 17.0],
+                'skipped_per_10s': 4.0, 'startup_ms': 500}
+        self.assertTrue(all(oks(gate.check(good, self.BASE)).values()))
+        # A run with no frame numbers: the medians are the others', and fail.
+        rows = gate.check(dict(good, avg_frame_ms_all=[16.9, 16.8]), self.BASE)
+        self.assertEqual([n for n, ok in oks(rows).items() if not ok], ['runs measured'])
+        self.assertIn('| runs measured | 2 of 3 | all | FAIL |', gate.table(rows))
+        self.assertFalse(oks(gate.check({'avg_frame_ms': 16.9}, self.BASE))['runs measured'])
 
     def test_nothing_passes_unmeasured_and_a_yield_fails(self):
         rows = gate.check({'yielded': True}, self.BASE)
@@ -387,7 +398,17 @@ def key_output(press):
             f'{{"done":1,"first":{press},"last":{press + 0.18:.3f},"late_ms":0,"echoes":2}}\n')
 
 
+def bench_log(status):
+    """A report's bench.log, as tools/bench.sh's `say` writes it."""
+    return ('21:48:02Z report in tools/out/bench/20261108T214802Z-run\n'
+            '21:48:30Z run 1 of 3\n'
+            f'21:52:11Z done (exit {status})\n')
+
+
 class Rerun(unittest.TestCase):
+    BASE = {'platform': 'sdl', 'runs': 2, 'avg_frame_ms': 21.6,
+            'avg_frame_ms_all': [21.6, 21.6], 'skipped_per_10s': 130.0, 'startup_ms': 540}
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
@@ -400,17 +421,29 @@ class Rerun(unittest.TestCase):
         with open(os.path.join(self.dir, name), encoding='utf-8') as f:
             return json.load(f)
 
-    def test_a_run_report_gains_its_platform(self):
-        # A report of before M4: its summary says no platform.
-        self.put('summary.json', json.dumps({'runs': 2, 'avg_frame_ms': 21.61}))
+    def there(self, name):
+        return os.path.exists(os.path.join(self.dir, name))
+
+    def finished(self, planned, status=0):
+        """run.txt's planned count and bench.log's last line."""
+        self.put('run.txt', f'name test\n{planned}\nmodelName:"OLED55B9PUA"\n')
+        self.put('bench.log', bench_log(status))
+
+    def two_runs(self):
         self.put('run1-stats.txt', STATS_SDL)
         self.put('run1.log', LOG)
         self.put('run1-play.jsonl', PLAY)
         self.put('run2-stats.txt', STATS_SDL)
         self.put('run2.log', LOG)
         self.put('run2-proc.txt', 'rss_kb=61000\ncpu_pct=0.40\nmem=310000\n')
-        # An automatic undo: a log, no numbers. Left out, as the bench did.
-        self.put('run3.log', '[1.0] platform: wayland (from x)\n')
+
+    def test_a_run_report_gains_its_platform(self):
+        # A report of before M4: its summary says no platform.
+        old = json.dumps({'runs': 2, 'avg_frame_ms': 21.61})
+        self.put('summary.json', old)
+        self.put('run1.json', '{"avg_frame_ms": 21.61}')
+        self.two_runs()
+        self.finished('runs 2')
         rc, out, _ = quiet(gate.main, ['rerun', self.dir])
         self.assertEqual(rc, 0)
         self.assertIn('rerun: 2 of the run pattern, platform sdl', out)
@@ -420,17 +453,76 @@ class Rerun(unittest.TestCase):
         self.assertEqual((s['runs'], s['platform'], s['avg_frame_ms']), (2, 'sdl', 21.61))
         self.assertEqual((s['rss_kb'], s['idle_cpu_pct']), (61000, 0.4))
         self.assertNotIn('pattern', s)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, 'run3.json')))
+        self.assertNotIn('missing', s)
+        self.assertTrue(oks(gate.check(s, self.BASE))['runs measured'])
+        # What the rerun replaced is kept, once: the copy is the bench's own.
+        self.assertEqual(self.got('summary.json.before-rerun'), json.loads(old))
+        self.assertEqual(self.got('run1.json.before-rerun'), {'avg_frame_ms': 21.61})
+        self.assertFalse(self.there('run2.json.before-rerun'), 'run2.json was not there')
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        self.assertEqual(self.got('summary.json.before-rerun'), json.loads(old))
+
+    def test_a_report_the_bench_stopped_is_left_alone(self):
+        # An automatic undo at run 3 (exit 4): the bench wrote no summary,
+        # and two runs' medians would pass a gate it never reached.
+        self.two_runs()
+        self.put('run3.log', '[1.0] platform: wayland (from x)\n')
+        for status in (1, 3, 4, 6):
+            self.finished('runs 3', status)
+            rc, _, err = quiet(gate.main, ['rerun', self.dir])
+            self.assertEqual(rc, 2, status)
+            self.assertIn(f'bench.log ends `done (exit {status})`: the bench stopped early', err)
+            self.assertIn('nothing written', err)
+        for name in ('run1.json', 'run2.json', 'summary.json', 'summary.json.before-rerun'):
+            self.assertFalse(self.there(name), name)
+
+    def test_without_the_done_line_every_planned_run_must_be_there(self):
+        # A bench that was killed: bench.log stops short of `done (exit N)`.
+        self.two_runs()
+        self.put('run.txt', 'name test\nruns 3\n')
+        self.put('bench.log', '21:48:02Z report in x\n21:50:30Z run 3 of 3\n')
+        rc, _, err = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, 2)
+        self.assertIn('of the 3 runs run.txt planned, run3 saved no logs', err)
+        self.put('run.txt', 'name test\nruns 2\n')
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        # And with no plan to count against, nothing shows it is whole.
+        os.remove(os.path.join(self.dir, 'run.txt'))
+        os.remove(os.path.join(self.dir, 'bench.log'))
+        rc, _, err = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, 2)
+        self.assertIn('run.txt says no planned count', err)
+
+    def test_a_planned_run_with_no_logs_or_numbers_is_not_measured(self):
+        self.two_runs()
+        self.finished('runs 3')
+        rc, out, _ = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, 0)
+        self.assertIn('; no logs for run3', out)
+        s = self.got('summary.json')
+        self.assertEqual((s['runs'], s['missing'], len(s['avg_frame_ms_all'])), (3, ['run3'], 2))
+        rows = gate.check(s, self.BASE)
+        self.assertFalse(oks(rows)['runs measured'])
+        self.assertIn('| runs measured | 2 of 3 | all | FAIL |', gate.table(rows))
+        # A run whose log has no frame numbers (no key reached the shell)
+        # no longer leaves run 1's numbers to stand for the report.
+        self.finished('runs 2')
+        self.put('run2-stats.txt', 'no key down in the log\n')
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        s = self.got('summary.json')
+        self.assertFalse(oks(gate.check(s, self.BASE))['runs measured'])
 
     def test_runs_of_two_platforms_write_no_summary(self):
         self.put('run1-stats.txt', STATS_SDL)
         self.put('run1.log', LOG)
         self.put('run2-stats.txt', STATS_SDL)
         self.put('run2.log', LOG_WAYLAND)
+        self.finished('runs 2')
         rc, _, err = quiet(gate.main, ['rerun', self.dir])
         self.assertEqual(rc, gate.NOT_COMPARABLE)
         self.assertIn('run1.json sdl, run2.json wayland', err)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, 'summary.json')))
+        for name in ('run1.json', 'run2.json', 'summary.json'):
+            self.assertFalse(self.there(name), name)
 
     def test_a_front_report(self):
         self.put('start.log', LOG_WAYLAND)
@@ -438,6 +530,7 @@ class Rerun(unittest.TestCase):
         self.put('front1-home.jsonl', key_output(FRONT_PRESS))
         self.put('front2.log', FRONT_LOG)
         self.put('front2-home.jsonl', key_output(FRONT_PRESS + 0.05))
+        self.finished('what coming back in front from netflix, 2 Home presses of 180 ms')
         rc, out, _ = quiet(gate.main, ['rerun', self.dir])
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.got('front1.json')['target5_ms'], 198)
@@ -452,11 +545,32 @@ class Rerun(unittest.TestCase):
         self.assertFalse(self.got('summary.json')['complete'])
         self.assertEqual(self.got('front2.json')['error'], 'the Home press failed')
 
+    def test_a_front_report_that_yielded_or_lacks_a_trip(self):
+        self.put('start.log', LOG_WAYLAND)
+        for n in (1, 2):
+            self.put(f'front{n}.log', FRONT_LOG)
+            self.put(f'front{n}-home.jsonl', key_output(FRONT_PRESS))
+        plan = 'what coming back in front from netflix, 3 Home presses of 180 ms'
+        # A person pressed on trip 3 (exit 3): not "2 of 2 measured".
+        self.put('front3-home.jsonl', '{"yield":{"at":1794287800}}\n')
+        self.finished(plan, 3)
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 2)
+        self.assertFalse(self.there('summary.json'))
+        # Finished, yet trip 3 saved no log: it counts, and fails.
+        self.finished(plan)
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        s = self.got('summary.json')
+        self.assertEqual((s['runs'], s['missing'], s['complete']), (3, ['front3'], False))
+        rows = oks(gate.check(s, dict(s, runs=3, target5_ms=198, missing=[], complete=True)))
+        self.assertFalse(rows['Home presses measured'])
+        self.assertFalse(rows['every trip reached its fade'])
+
     def test_an_apps_report(self):
         self.put('start.log', LOG)
         self.put('home-netflix-cold.jsonl', key_output(1010.651))
         self.put('home-netflix-cold.log', '[1010.871] foreground: first frame after 12 ms\n')
         self.put('home-netflix-warm.jsonl', key_output(None))
+        self.finished('apps netflix')
         rc, out, _ = quiet(gate.main, ['rerun', self.dir])
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.got('home-netflix-cold.json')['target5_ms'], 220)
@@ -465,10 +579,41 @@ class Rerun(unittest.TestCase):
         self.assertEqual((s['pattern'], s['platform'], s['runs'], s['target5_ms_all']),
                          ('apps', 'sdl', 2, [220]))
         self.assertFalse(oks(gate.check(s, dict(s, runs=2)))['Home presses measured'])
+        # Two apps planned, one's presses not saved: four presses, one measured.
+        self.finished('apps netflix youtube.leanback.v4')
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        s = self.got('summary.json')
+        self.assertEqual((s['runs'], s['missing']), (4, ['home-youtube.leanback.v4-cold',
+                                                         'home-youtube.leanback.v4-warm']))
 
     def test_a_folder_with_no_saved_logs(self):
         self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 2)
+        self.finished('runs 3')
+        rc, _, err = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, 2)
+        self.assertIn('no saved logs', err)
         self.assertEqual(quiet(gate.main, ['rerun', os.path.join(self.dir, 'none')])[0], 2)
+
+
+class CheckReads(unittest.TestCase):
+    """A summary or baseline that does not read is exit 2, not a FAIL."""
+
+    def test_an_empty_missing_or_odd_file_is_exit_2(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        good, empty, listed = (os.path.join(d, n) for n in ('good.json', 'empty.json', 'l.json'))
+        with open(good, 'w', encoding='utf-8') as f:
+            json.dump({'platform': 'wayland', 'avg_frame_ms': 17.0}, f)
+        open(empty, 'w').close()
+        with open(listed, 'w', encoding='utf-8') as f:
+            f.write('[1]')
+        for summary, baseline, said in [(empty, good, 'empty.json: Expecting value'),
+                                        (good, os.path.join(d, 'none.json'), 'none.json'),
+                                        (good, listed, 'l.json: not a JSON object')]:
+            rc, out, err = quiet(gate.main, ['check', summary, baseline])
+            self.assertEqual(rc, 2, said)
+            self.assertEqual(out, '')
+            self.assertIn(said, err)
 
 
 class Params(unittest.TestCase):
