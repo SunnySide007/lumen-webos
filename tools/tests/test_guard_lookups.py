@@ -50,12 +50,14 @@ class GuardLogTest(unittest.TestCase):
         return os.path.join(self.dir.name, name)
 
     def run_main(self, *logs, owner=None):
+        """The report; what went to stderr is left in self.err."""
         args = [*logs, '--rules', os.path.join(self.dir.name, 'rules')]
         if owner:
             args += ['--owner', self.write('owner.txt', owner)]
-        with redirect_stdout(io.StringIO()) as out:
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             code = lookups.main(args)
         self.assertEqual(code, 0)
+        self.err = err.getvalue()
         return out.getvalue()
 
     def test_counts_names_across_both_files(self):
@@ -98,10 +100,11 @@ class GuardLogTest(unittest.TestCase):
     def test_bad_lines_are_skipped_and_counted(self):
         log = self.write('lookups.log', f'{T0} A a.example allow\nhalf a line\n'
                                         f'{T0} A two words allow extra\nnot-a-time A b.example allow\n'
-                                        '99999999999999999999 A c.example allow\n')
+                                        '99999999999999999999 A c.example allow\n'
+                                        f'{"9" * 5000} A d.example allow\n')
         report = self.run_main(log)
         self.assertIn('1 lookups of 1 names', report)
-        self.assertIn('4 of 5 lines skipped', report)
+        self.assertIn('5 of 6 lines skipped', report)
 
     def test_the_hooks_heartbeat_probes_are_left_out(self):
         log = self.write('lookups.log', f'{T0} A www.netflix.com allow\n'
@@ -233,11 +236,64 @@ class GuardLogTest(unittest.TestCase):
         os.makedirs(empty)
         self.write('empty/notes.txt', line(0, 'a.example'))
         folder = self.pull('2026-12-04', live=[line(0, 'b.example')])
-        with redirect_stderr(io.StringIO()) as err:
-            report = self.run_main(empty, folder)
-        self.assertIn(f'no lookups.log in {empty}; left out', err.getvalue())
+        report = self.run_main(empty, folder)
+        self.assertIn(f'no lookups.log in {empty}; left out', self.err)
         self.assertIn('1 pull(s), 1 file(s): 1 lines read', report)
         self.assertIn('| b.example | 1 | A |', report)
+
+    def test_a_folder_of_pulls_is_taken_in_logs_order(self):
+        lines = [line(i, f'n{i}.example') for i in range(6)]
+        # Each pull the one before and a line more, made out of name order.
+        for n, name in enumerate(['2026-12-04', '2026-12-04.2', '2026-12-04.9', '2026-12-04.10',
+                                  '2026-12-05']):
+            self.pull(name, live=lines[:n + 2])
+        # Not pulls: left alone.
+        self.pull('2026-12-04.x', live=[line(9, 'x.example')])
+        self.pull('notes', live=[line(9, 'y.example')])
+        report = self.run_main(self.dir.name)
+        self.assertIn('5 pull(s), 5 file(s): 20 lines read, 14 of them left out as overlap', report)
+        self.assertIn('6 lookups of 6 names', report)
+        self.assertNotIn('x.example', report)
+        self.assertEqual(self.err, '')
+
+    def test_a_pull_from_before_the_dated_folders_is_said_and_not_counted(self):
+        self.pull('2026-12-04', live=[line(0, 'a.example')])
+        self.write('lookups.log', line(0, 'old.example'))
+        report = self.run_main(self.dir.name)
+        self.assertIn('lookups.log* is a pull from before the dated folders, not counted', self.err)
+        self.assertIn('1 lookups of 1 names', report)
+        self.assertNotIn('old.example', report)
+
+    def test_an_older_pull_out_of_order_counts_none_of_its_lines(self):
+        # Pulled in this order, the second named by a clock a week ahead, so
+        # it sorts third: 12-03, 12-10, 12-05, then 12-11 after a rotation.
+        # Nine lines in all.
+        n = [line(i, f'n{i}.example') for i in range(9)]
+        self.pull('2026-12-03', n[0:1], n[1:3])
+        self.pull('2026-12-10', n[0:1], n[1:5])
+        self.pull('2026-12-05', n[0:1], n[1:7])
+        self.pull('2026-12-11', n[1:7], n[7:9])
+        report = self.run_main(self.dir.name)
+        self.assertIn('2026-12-10 holds only lines the pull before it holds', self.err)
+        self.assertNotIn('torn', self.err)
+        # Read 3 + 7 + 5 + 8; left out 3, then all 5 of 12-10, then 6.
+        self.assertIn('4 pull(s), 8 file(s): 23 lines read, 14 of them left out as overlap', report)
+        self.assertIn('9 lookups of 9 names', report)
+
+    def test_a_torn_pull_is_said(self):
+        a, b, c = (line(i, f'{n}.example') for i, n in enumerate('abc'))
+        # The old lookups.log.1 beside the new lookups.log: a rotation came
+        # between the two copies, and b is missing.
+        report = self.run_main(self.pull('2026-12-04', [a], [b]), self.pull('2026-12-05', [a], [c]))
+        self.assertIn('2026-12-05 shares no lines with the pull before it, yet begins at '
+                      '2026-10-30 00:00:00Z, no later than that one ends (2026-10-30 00:00:01Z): '
+                      'torn by a rotation', self.err)
+        self.assertIn('0 of them left out', report)
+
+    def test_disjoint_pulls_in_order_are_not_said(self):
+        a, b, c, d = (line(i, f'{n}.example') for i, n in enumerate('abcd'))
+        self.run_main(self.pull('2026-12-04', [a], [b]), self.pull('2026-12-05', [c], [d]))
+        self.assertEqual(self.err, '')
 
     def test_the_lookups_per_day(self):
         report = self.run_main(self.pull('2026-12-04', [

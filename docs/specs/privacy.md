@@ -366,7 +366,9 @@ plan is under "G2 on the TV".
   (a full disk) is dropped and counted. It never leaves the TV unless
   fetched over SSH: `tools/guard.sh log` copies both files into a new
   dated folder, `tools/out/guard/YYYY-MM-DD` (then `.2`, `.3` the same
-  day), never over an earlier pull, and summarises every pull kept with
+  day, and never before the latest pull kept), never over an earlier
+  pull, and copies again when the files' inodes show Guard rotated its
+  log meanwhile. It summarises every pull kept with
   `tools/guard/lookups.py`. Pulls days apart overlap, so it matches them
   as sequences, by where a rotation can leave them, and counts each line
   once: two identical lines, a name asked twice in one second, count

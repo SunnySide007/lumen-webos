@@ -726,13 +726,31 @@ case $1 in
         case $3 in *"${FAKE_TAMPER:-no such file}") echo tampered >>"$R$3" ;; esac ;;
     run)
         [ "$2" = /var/lib/webosbrew/init.d/lumen-guard ] && exit 0
-        # guard.sh log's listing of the log files, answered with other names.
-        case $2 in *'&& echo $f'*) [ -z "${FAKE_LOG_LIST:-}" ] || { printf '%s\n' "$FAKE_LOG_LIST"; exit 0; } ;; esac
+        # guard.sh log's listing of the log files, answered with other lines.
+        case $2 in *'set -- $(ls -lni $f)'*) [ -z "${FAKE_LOG_LIST:-}" ] || { printf '%s\n' "$FAKE_LOG_LIST"; exit 0; } ;; esac
         cmd=$(printf '%s\n' "$2" | on_tv)
         case $2 in
             *"${FAKE_BAD_SHA:-no such command}"*) sh -c "$cmd" | sed '1s/^[0-9a-f]*/0000/' ;;
             *) sh -c "$cmd" ;;
-        esac ;;
+        esac
+        rc=$?
+        g=$R/var/lib/lumen/guard
+        case $2 in
+            "cat /var/lib/lumen/guard/lookups.log.1")
+                # Guard rotates its log just after the copy of lookups.log.1:
+                # on the Nth such copy, or on every one.
+                n=$(($(cat "$T/copies.1" 2>/dev/null || echo 0) + 1))
+                echo "$n" >"$T/copies.1"
+                case ${FAKE_ROTATE_AFTER:-} in
+                    "$n" | every)
+                        mv "$g/lookups.log" "$g/lookups.log.1"
+                        echo "1793318500 A rotated$n.example allow" >"$g/lookups.log" ;;
+                esac ;;
+            "cat /var/lib/lumen/guard/${FAKE_KILL_AT:-no such file}")
+                # The owner presses Ctrl-C (here, a TERM) during this copy.
+                kill -TERM "$PPID" ;;
+        esac
+        exit "$rc" ;;
     script) on_tv <"$2" >"$R/script.sh" && sh "$R/script.sh" ;;
 esac
 EOF
@@ -899,7 +917,6 @@ EOF
     cmp "$g/lookups.log" "$T/out/2026-12-04.2/lookups.log"
     cmp "$g/lookups.log.1" "$T/out/2026-12-04.2/lookups.log.1"
     [[ "$output" == *"fetched lookups.log.1 lookups.log into $T/out/2026-12-04.2"* ]]
-    [[ "$output" == *"across the 2 pull(s) kept"* ]]
     [[ "$output" == *"2 pull(s), 4 file(s): 5 lines read, 2 of them left out as overlap"* ]]
     [[ "$output" == *"3 lookups of 2 names"* ]]
     # A rotation, then a pull the next day: the first pull's lookups.log.1 is
@@ -943,8 +960,9 @@ EOF
     fake_day 2026-12-04
     mkdir -p "$T/out/2026-12-04"
     echo kept >"$T/out/2026-12-04/lookups.log"
-    for list in '../../etc/passwd' 'lookups.log lookups.log.2' 'lookups.log;reboot' \
-        '/var/lib/lumen/guard/lookups.log' '.lookups.log'; do
+    for list in '../../etc/passwd 1 2' $'lookups.log 1 2\nlookups.log.2 3 4' 'lookups.log;reboot 1 2' \
+        '/var/lib/lumen/guard/lookups.log 1 2' '.lookups.log 1 2' 'lookups.log 1 2 3' 'lookups.log x 2' \
+        'lookups.log'; do
         : >"$CALLS"
         FAKE_LOG_LIST="$list" guardctl log
         [ "$status" -eq 1 ]
@@ -961,22 +979,91 @@ EOF
     fake_day 2026-12-04
     printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log.1"
     # Listed, but gone by the time it is fetched.
-    FAKE_LOG_LIST='lookups.log.1 lookups.log' guardctl log
+    FAKE_LOG_LIST=$'lookups.log.1 1 10\nlookups.log 2 10' guardctl log
     [ "$status" -eq 1 ]
     [[ "$output" == *"could not fetch /var/lib/lumen/guard/lookups.log; nothing kept from this pull"* ]]
     [ -z "$(ls -A "$T/out")" ]
 }
 
-@test "guard.sh log says when this PC's date puts the new pull before an earlier one" {
+@test "guard.sh log fetches again when Guard's log rotates mid-fetch, so no pull is torn" {
     fake_tv
     fake_day 2026-12-04
-    mkdir -p "$T/out/2026-12-05"
-    printf '1793318400 A www.netflix.com allow\n' >"$T/out/2026-12-05/lookups.log"
-    printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log"
+    g="$R/var/lib/lumen/guard"
+    printf '1793318400 A a.example allow\n1793318401 A b.example allow\n' >"$g/lookups.log.1"
+    printf '1793318402 A c.example allow\n' >"$g/lookups.log"
     guardctl log
     [ "$status" -eq 0 ]
-    [ -f "$T/out/2026-12-04/lookups.log" ]
-    [[ "$output" == *"this PC's date puts 2026-12-04 before a pull kept earlier"* ]]
+    printf '1793318403 A d.example allow\n' >>"$g/lookups.log"
+    # Just after this pull copies lookups.log.1 (the test's second copy of
+    # it), lookups.log becomes it and a new one begins: the copy so far would
+    # be the old .1 and the new log.
+    FAKE_ROTATE_AFTER=2 guardctl log
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Guard's log rotated during the fetch; fetching it again"* ]]
+    cmp "$g/lookups.log.1" "$T/out/2026-12-04.2/lookups.log.1"
+    cmp "$g/lookups.log" "$T/out/2026-12-04.2/lookups.log"
+    [ "$(ls -A "$T/out/2026-12-04.2" | tr '\n' ' ')" = "lookups.log lookups.log.1 " ]
+    # a to d once each, and the line after the rotation: 5. The second pull
+    # is c and d, then that line, and shares c with the first.
+    [[ "$output" == *"2 pull(s), 4 file(s): 6 lines read, 1 of them left out as overlap"* ]]
+    [[ "$output" == *"5 lookups of 5 names"* ]]
+    [[ "$output" != *"torn by a rotation"* ]]
+}
+
+@test "guard.sh log keeps nothing when Guard's log rotates during every fetch" {
+    fake_tv
+    fake_day 2026-12-04
+    mkdir -p "$T/out/2026-12-04"
+    echo kept >"$T/out/2026-12-04/lookups.log"
+    printf '1793318400 A a.example allow\n' >"$R/var/lib/lumen/guard/lookups.log.1"
+    printf '1793318401 A b.example allow\n' >"$R/var/lib/lumen/guard/lookups.log"
+    FAKE_ROTATE_AFTER=every guardctl log
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"rotated during each of 3 fetches; nothing kept from this pull"* ]]
+    [ "$(grep -c '^run|cat /var/lib/lumen/guard/lookups.log.1|' "$CALLS")" -eq 3 ]
+    [ "$(ls -A "$T/out")" = 2026-12-04 ]
+    [ "$(cat "$T/out/2026-12-04/lookups.log")" = kept ]
+}
+
+@test "guard.sh log keeps nothing of a pull interrupted mid-fetch" {
+    fake_tv
+    fake_day 2026-12-04
+    mkdir -p "$T/out/2026-12-04"
+    echo kept >"$T/out/2026-12-04/lookups.log"
+    printf '1793318400 A a.example allow\n' >"$R/var/lib/lumen/guard/lookups.log.1"
+    printf '1793318401 A b.example allow\n' >"$R/var/lib/lumen/guard/lookups.log"
+    # TERM while lookups.log comes in, lookups.log.1.part already here.
+    FAKE_KILL_AT=lookups.log guardctl log
+    [ "$status" -ne 0 ]
+    grep -q '^run|cat /var/lib/lumen/guard/lookups.log|' "$CALLS"
+    [ "$(ls -A "$T/out")" = 2026-12-04 ]
+    [ "$(cat "$T/out/2026-12-04/lookups.log")" = kept ]
+}
+
+@test "guard.sh log never puts a pull before the latest kept, though this PC's date is earlier" {
+    fake_tv
+    g="$R/var/lib/lumen/guard"
+    add() {
+        for i in "$@"; do echo "$((1793318400 + i)) A n$i.example allow" >>"$g/lookups.log"; done
+    }
+    add 1 2 3 4
+    fake_day 2026-12-03
+    guardctl log
+    [ "$status" -eq 0 ]
+    add 5 6 7
+    # The clock ran a week ahead for this one.
+    FAKE_DAY=2026-12-10 guardctl log
+    [ "$status" -eq 0 ]
+    add 8 9 10
+    FAKE_DAY=2026-12-05 guardctl log
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"this PC's date, 2026-12-05, is before the latest pull kept, 2026-12-10: this pull goes after it, under 2026-12-10"* ]]
+    add 11 12 13
+    FAKE_DAY=2026-12-11 guardctl log
+    [ "$status" -eq 0 ]
+    [ "$(ls "$T/out" | tr '\n' ' ')" = "2026-12-03 2026-12-10 2026-12-10.2 2026-12-11 " ]
+    [[ "$output" == *"4 pull(s), 4 file(s): 34 lines read, 21 of them left out as overlap"* ]]
+    [[ "$output" == *"13 lookups of 13 names"* ]]
 }
 
 @test "guard.sh log says when a pull from before the dated folders isn't counted" {

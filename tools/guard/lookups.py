@@ -2,12 +2,14 @@
 """Summarises Lumen Guard's lookup log as markdown: names by count, then days.
 
     python3 -I tools/guard/lookups.py PULL... [--owner FILE]
-    python3 -I tools/guard/lookups.py tools/out/guard/2026-12-04 tools/out/guard/2026-12-04.2
+    python3 -I tools/guard/lookups.py tools/out/guard
 
 tools/guard.sh log fetches the TV's lookups.log.1 and lookups.log into a new
-dated folder under tools/out/guard/, a pull, and runs this on every pull it
-kept, oldest first. Each argument is a pull folder, or a log file; files in
-one folder make one pull, lookups.log.1 before lookups.log.
+dated folder under tools/out/guard/, a pull, and runs this on that folder.
+Each argument is a folder of pulls, taken in tools/guard.sh log's order
+(YYYY-MM-DD, then YYYY-MM-DD.2, .3 and on, .10 after .9); a pull folder; or
+a log file. Files in one folder make one pull, lookups.log.1 before
+lookups.log. The arguments are taken in the order given.
 
 Each log line is `<unix seconds> <type> <name> <verdict>`; this counts the
 lookups of each name, the types asked, when it was first and last seen (UTC),
@@ -26,11 +28,16 @@ pull holds an older one's files from one of them on: the same lookups.log.1
 and its lookups.log grown (no rotation between the pulls), or its lookups.log
 grown into the newer lookups.log.1 (one rotation), or nothing of it (two or
 more: what came between is gone). Each pull is matched against the one before
-it, in the order given, as a sequence of lines in just those ways, and the
-lines it shares are left out. Lines are never matched one by one, so a name
-asked twice in one second, two identical lines, counts twice; and lines that
-only an older pull holds, from before a rotation, still count once. A last
-line without its newline, which Guard was still writing, is skipped.
+it, in order, as a sequence of lines in just those ways, and the lines it
+shares are left out. Lines are never matched one by one, so a name asked
+twice in one second, two identical lines, counts twice; and lines that only
+an older pull holds, from before a rotation, still count once. A pull the one
+before it holds whole (an older pull, out of order) counts none of its lines,
+and the next is matched against that one before it. A pull that shares
+nothing with the one before it, yet begins no later than that one ends, is
+said on stderr: torn by a rotation during its fetch, or out of order, its
+shared lines count twice. A last line without its newline, which Guard was
+still writing, is skipped.
 """
 
 import argparse
@@ -68,9 +75,13 @@ PROBE_SUFFIX = '.lumen.invalid'
 REFUSED = ('block', 'would-block')
 # A log file as Guard names it in a pull folder.
 LOG_NAME = re.compile(r'lookups\.log(\.[0-9]+)?')
+# A pull folder as tools/guard.sh log names it: the day, then a number for a
+# later pull that day.
+PULL_NAME = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\.([1-9][0-9]*))?')
 # Later than any clock Guard reads, and as late as the dates shown go on
-# every system: a line with a later time is skipped.
+# every system: a line with a later time is skipped. Its digits, at most.
 MAX_TS = 32503679999  # 2999-12-31 23:59:59Z
+MAX_TS_DIGITS = len(str(MAX_TS))
 
 
 def rotation(path):
@@ -79,17 +90,39 @@ def rotation(path):
     return -int(m.group(1)) if m else 0
 
 
+def pull_order(name):
+    """Pull folders sort as tools/guard.sh log makes them: by day, then number."""
+    day, n = PULL_NAME.fullmatch(name).groups()
+    return day, int(n or 0)
+
+
+def log_files(folder, entries):
+    names = [e for e in entries if LOG_NAME.fullmatch(e) and os.path.isfile(os.path.join(folder, e))]
+    return sorted((os.path.join(folder, e) for e in names), key=rotation)
+
+
 def pulls_of(paths):
     """The arguments as pulls, in the order given: [(where, [file, ...])].
 
-    A folder is one pull, of the log files in it. Files are one pull per
-    folder they sit in, placed where the first of them is given."""
+    A folder holding pull folders gives those, in tools/guard.sh log's order.
+    Any other folder is one pull, of the log files in it. Files are one pull
+    per folder they sit in, placed where the first of them is given."""
     pulls, groups = [], {}
     for path in paths:
         if os.path.isdir(path):
-            names = [e for e in os.listdir(path) if LOG_NAME.fullmatch(e)
-                     and os.path.isfile(os.path.join(path, e))]
-            pulls.append((path, sorted((os.path.join(path, e) for e in names), key=rotation)))
+            entries = os.listdir(path)
+            kept = sorted((e for e in entries if PULL_NAME.fullmatch(e)
+                           and os.path.isdir(os.path.join(path, e))), key=pull_order)
+            if not kept:
+                pulls.append((path, log_files(path, entries)))
+                continue
+            if log_files(path, entries):
+                print(f'lookups.py: {os.path.join(path, "lookups.log*")} is a pull from before '
+                      'the dated folders, not counted: move it into one, named for the day it '
+                      'was fetched, to count it', file=sys.stderr)
+            for e in kept:
+                folder = os.path.join(path, e)
+                pulls.append((folder, log_files(folder, os.listdir(folder))))
             continue
         folder = os.path.dirname(os.path.abspath(path))
         if folder not in groups:
@@ -115,6 +148,23 @@ def read_pull(paths):
                     partial += 1
         files.append(lines)
     return files, partial
+
+
+def parse(line):
+    """(time, type, name, verdict), or None for a line Guard did not write."""
+    fields = line.split()
+    if (len(fields) != 4 or not fields[0].isdigit() or len(fields[0]) > MAX_TS_DIGITS
+            or int(fields[0]) > MAX_TS):
+        return None
+    return int(fields[0]), fields[1], fields[2], fields[3]
+
+
+def times(files):
+    """A pull's first and last times, from the lines that parse."""
+    lines = [line for f in files for line in f]
+    first = next((p[0] for p in map(parse, lines) if p), None)
+    last = next((p[0] for p in map(parse, reversed(lines)) if p), None)
+    return first, last
 
 
 def overlap(older, newer):
@@ -146,23 +196,40 @@ class Log:
         """The lines read, less those left out as overlap."""
         return self.read - self.overlap
 
-    def add_pull(self, files, partial, before):
-        """`before` is the previous pull's files, or None."""
+    def add_pull(self, where, files, partial, before):
+        """Counts the lines of a pull, `files`, that `before`, the pull
+        before it (or None), lacks. Returns the pull to match the next one
+        against."""
         self.pulls += 1
         self.files += len(files)
-        self.read += sum(len(f) for f in files) + partial
+        total = sum(len(f) for f in files)
+        self.read += total + partial
         self.skipped += partial
         shared = overlap(before, files) if before else 0
+        if before and shared < total and overlap(files, before) == total:
+            # An older pull than the one before it: its lines are counted already.
+            self.overlap += total
+            print(f'lookups.py: {where} holds only lines the pull before it holds, an older '
+                  'pull out of order; none of it counted', file=sys.stderr)
+            return before
+        if before and total and not shared:
+            first, last = times(files)[0], times(before)[1]
+            if first is not None and last is not None and first <= last:
+                print(f'lookups.py: {where} shares no lines with the pull before it, yet begins '
+                      f'at {when(first)}, no later than that one ends ({when(last)}): torn by a '
+                      'rotation during its fetch, or out of order? Lines in both count twice',
+                      file=sys.stderr)
         self.overlap += shared
         for line in [line for f in files for line in f][shared:]:
             self.add_line(line)
+        return files
 
     def add_line(self, line):
-        fields = line.split()
-        if len(fields) != 4 or not fields[0].isdigit() or int(fields[0]) > MAX_TS:
+        fields = parse(line)
+        if fields is None:
             self.skipped += 1
             return
-        ts, qtype, name, verdict = int(fields[0]), fields[1], fields[2], fields[3]
+        ts, qtype, name, verdict = fields
         if name.endswith(PROBE_SUFFIX):
             self.probes += 1
             return
@@ -184,8 +251,7 @@ def read_log(paths):
             print(f'lookups.py: no lookups.log in {where}; left out', file=sys.stderr)
             continue
         lines, partial = read_pull(files)
-        log.add_pull(lines, partial, before)
-        before = lines
+        before = log.add_pull(where, lines, partial, before)
     return log
 
 
@@ -242,7 +308,8 @@ def render(log, decide):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0])
     parser.add_argument('logs', nargs='+', metavar='PULL',
-                        help='pull folders from tools/guard.sh log, oldest first, or log files')
+                        help="tools/guard.sh log's folder of pulls, pull folders (oldest first) "
+                             'or log files')
     parser.add_argument('--rules', default=rules.PROFILE, help='default: profiles/guard')
     parser.add_argument('--owner', help="the owner's file, if any")
     args = parser.parse_args(argv)
