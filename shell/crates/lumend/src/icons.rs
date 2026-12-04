@@ -15,10 +15,11 @@
 //!    folders, root's, writable by no one else. The walk to them is one
 //!    name at a time with no link followed, and Lumen's folder is held open
 //!    from then on: every write is relative to it.
-//! 2. The lock is the script's: `lg-icons.lock`, a link to the holder's
-//!    pid, stale unless that pid is lumend's (its command line names it,
-//!    and on the TV it runs lumend's binary), so the daemon and a
-//!    `lumend icons` never copy at once.
+//! 2. One copy at a time: an `flock` on `icons.lock` in lumend's own
+//!    folder, so the daemon and a `lumend icons` never copy at once, and
+//!    the kernel drops it with its holder. While the old script copies
+//!    (its `lg-icons.lock` names a live `lumen-icons.sh`, as an IPK from
+//!    before M5 still runs it), lumend's copy answers busy.
 //! 3. A copy cut off between the swap's two renames is put back.
 //! 4. `listLaunchPoints`, asked by lumend itself, at most 4 MB, with
 //!    `returnValue: true`.
@@ -42,6 +43,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -51,11 +53,12 @@ use serde_json::Value;
 
 use crate::bus::{self, Bus};
 use crate::fsat::{Dir, check_private, open_regular, read_capped};
-use crate::paths::{APP_ID, DEV_APPS, Root, SHARED};
+use crate::paths::{APP_ID, DEV_APPS, DIR, ICONS_LOCK_NAME, Root, SHARED};
 
 pub const OUT: &str = "lg-icons";
 const NEW: &str = "lg-icons.new";
 const OLD: &str = "lg-icons.old";
+/// The old script's lock, a link to its pid; lumend only reads it.
 const LOCK: &str = "lg-icons.lock";
 /// The script's scratch folder, removed if a run of it left one.
 const WORK: &str = "lg-icons.work";
@@ -313,68 +316,45 @@ pub fn has_copy(root: &Root) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Whether `pid` is a run of lumend: its command line names lumend's
-/// binary and, on the TV, it runs it.
-fn holder_alive(root: &Root, pid: &str) -> bool {
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+/// The copy's lock: an `flock` on `icons.lock` in lumend's own folder,
+/// which only root can reach, so the kernel lets it go with its holder,
+/// however that ended, and nothing in Lumen's folder can hold or wedge it.
+/// `None` while another copy (the daemon's or a `lumend icons`) holds it.
+fn lock(root: &Root, me: u32) -> Result<Option<File>, Failure> {
+    let dir = Dir::open_path(&root.path(DIR)).map_err(|e| io(format!("{DIR}: {e}")))?;
+    check_private(&dir.meta().map_err(io)?, me, DIR).map_err(io)?;
+    let name = OsStr::new(ICONS_LOCK_NAME);
+    let file = match dir.stat_opt(name).map_err(io)? {
+        None => dir.create(name, 0o600).or_else(|_| dir.open_rw(name)),
+        Some(m) if m.is_file() && m.uid == me && m.nlink == 1 => dir.open_rw(name),
+        Some(_) => {
+            return Err(io(format!(
+                "{ICONS_LOCK_NAME} is not a plain file of root's"
+            )));
+        }
+    }
+    .map_err(io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(io(e)),
+    }
+}
+
+/// Whether the old script, `lumen-icons.sh`, copies now: its lock, a link
+/// to its pid in Lumen's folder, names a live process whose command line
+/// names it. An IPK from before M5 still ships and runs it (the bench's
+/// last good build), so lumend's copy waits its turn. Anything else there
+/// is left alone: it holds nothing of lumend's.
+fn script_copies(app: &Dir) -> bool {
+    let Ok(target) = app.readlink(OsStr::new(LOCK)) else {
         return false;
-    }
-    let named = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
-        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-        line.contains("lumend/lumend")
-    });
-    named
-        && (!root.is_tv()
-            || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
-                exe.to_string_lossy().trim_end_matches(" (deleted)") == crate::paths::BIN
-            }))
-}
-
-/// The script's lock, held until dropped.
-struct Lock<'a> {
-    app: &'a Dir,
-    pid: String,
-}
-
-impl<'a> Lock<'a> {
-    fn holder(app: &Dir) -> Option<String> {
-        app.readlink(OsStr::new(LOCK))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    }
-
-    /// The lock, or `None` while another run holds it.
-    fn take(app: &'a Dir, root: &Root) -> Result<Option<Self>, Failure> {
-        let name = OsStr::new(LOCK);
-        let pid = std::process::id().to_string();
-        // A folder in its place would take the link inside it.
-        if app.stat_opt(name).map_err(io)?.is_some_and(|m| m.is_dir()) {
-            app.remove_tree(name, &mut { REMOVE_BUDGET }).map_err(io)?;
-        }
-        if app.symlink(Path::new(&pid), name).is_ok() {
-            return Ok(Some(Self { app, pid }));
-        }
-        let holder = Self::holder(app).unwrap_or_default();
-        if holder_alive(root, &holder) {
-            return Ok(None);
-        }
-        // Only the stale lock: another run may have just taken it over.
-        if Self::holder(app).as_deref() == Some(holder.as_str()) {
-            let _ = app.unlink(name);
-        }
-        Ok(app
-            .symlink(Path::new(&pid), name)
-            .ok()
-            .map(|()| Self { app, pid }))
-    }
-}
-
-impl Drop for Lock<'_> {
-    fn drop(&mut self) {
-        if Self::holder(self.app).as_deref() == Some(self.pid.as_str()) {
-            let _ = self.app.unlink(OsStr::new(LOCK));
-        }
-    }
+    };
+    let pid = target.to_string_lossy();
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|raw| String::from_utf8_lossy(&raw).contains("lumen-icons.sh"))
 }
 
 /// What every run leaves tidy: the scratch folders gone, and the old copy
@@ -484,9 +464,12 @@ pub fn copy(root: &Root, bus: &dyn Bus) -> Result<Icons, Failure> {
         return Err(folders("not root"));
     }
     let app = pin(root, me).map_err(folders)?;
-    let Some(_lock) = Lock::take(&app, root)? else {
+    let Some(_lock) = lock(root, me)? else {
         return Ok(Icons::Busy);
     };
+    if script_copies(&app) {
+        return Ok(Icons::Busy);
+    }
     let result = copy_locked(root, bus, &app, me);
     tidy(&app);
     result
@@ -595,6 +578,9 @@ mod tests {
             }
             std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::create_dir_all(root.path(INPUTS)).unwrap();
+            std::fs::create_dir_all(root.path(DIR)).unwrap();
+            std::fs::set_permissions(root.path(DIR), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
             let tv = Self {
                 base,
                 root,
@@ -954,19 +940,44 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // a child that outlives one run
-    fn a_live_lock_makes_a_run_wait_its_turn_and_a_stale_one_is_taken_over() {
+    fn one_copy_at_a_time_and_the_lock_goes_with_its_holder() {
         let tv = Tv::new();
-        // This test's own pid: its command line names neither program, so the
-        // lock is stale.
+        let me = crate::sys::os::euid();
+        // Another copy holds it: this one is busy and touches nothing.
+        let held = lock(&tv.root, me).unwrap().expect("free");
+        assert_eq!(tv.run(), Ok(Icons::Busy));
+        assert!(!tv.out().exists());
+        // Its holder gone, however it ended, the next copy runs.
+        drop(held);
+        assert!(matches!(tv.run(), Ok(Icons::Changed { .. })));
+        let file = tv.root.path(&format!("{DIR}/{ICONS_LOCK_NAME}"));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(lock(&tv.root, me).unwrap().is_some(), "released");
+        // A lock file that isn't a plain file of root's is no lock at all.
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &file).unwrap();
+        assert_eq!(tv.run().unwrap_err().0, IconsFault::Io);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a child that outlives one run
+    fn the_old_scripts_live_lock_makes_a_copy_wait_and_nothing_else_in_lumens_folder_does() {
+        let tv = Tv::new();
+        // Whatever stands at the old lock's name holds nothing: a file, a
+        // folder, a link to a pid that is no script (this test's own).
+        std::fs::write(tv.app().join(LOCK), "planted").unwrap();
+        assert!(matches!(tv.run(), Ok(Icons::Changed { .. })));
+        std::fs::remove_file(tv.app().join(LOCK)).unwrap();
+        std::fs::create_dir(tv.app().join(LOCK)).unwrap();
+        assert!(tv.run().is_ok());
+        std::fs::remove_dir(tv.app().join(LOCK)).unwrap();
         std::os::unix::fs::symlink(std::process::id().to_string(), tv.app().join(LOCK)).unwrap();
         assert!(tv.run().is_ok());
-        assert!(
-            std::fs::symlink_metadata(tv.app().join(LOCK)).is_err(),
-            "released"
-        );
-        // The script the lock was made for is gone: a run of it no longer
-        // holds the lock.
+        std::fs::remove_file(tv.app().join(LOCK)).unwrap();
+        // A live run of the old script: lumend waits its turn.
         let Ok(mut script) = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5", "lumen-icons.sh"])
             .spawn()
@@ -974,24 +985,13 @@ mod tests {
             return;
         };
         std::os::unix::fs::symlink(script.id().to_string(), tv.app().join(LOCK)).unwrap();
-        let taken = tv.run();
+        let waited = tv.run();
         let _ = script.kill();
         let _ = script.wait();
-        assert!(taken.is_ok(), "{taken:?}");
-        // A pid that is a run of lumend: a child whose command line names it.
-        let Ok(mut child) = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 5", crate::paths::BIN])
-            .spawn()
-        else {
-            return;
-        };
-        std::os::unix::fs::symlink(child.id().to_string(), tv.app().join(LOCK)).unwrap();
-        assert_eq!(tv.run(), Ok(Icons::Busy));
-        let _ = child.kill();
-        let _ = child.wait();
+        assert_eq!(waited, Ok(Icons::Busy));
         assert!(
             std::fs::symlink_metadata(tv.app().join(LOCK)).is_ok(),
-            "not ours to remove"
+            "the script's lock is not lumend's to remove"
         );
     }
 

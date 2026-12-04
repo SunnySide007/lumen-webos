@@ -24,9 +24,12 @@
 //! `lumend` answers each request once ([`Reply`]). Each kind of request has
 //! its own kind of reply, and a slow one (an icon copy) may be answered
 //! after a quick one asked later, so the shell pairs them by kind, not by
-//! order. It may also send one event unasked: `relaunch home-key` or
+//! order. It may also send two events unasked: `relaunch home-key` or
 //! `relaunch other`, when SAM starts Lumen again while it runs (a Home press
-//! with Lumen in front, if the B9 reports one to a root subscriber).
+//! with Lumen in front, if the B9 reports one to a root subscriber), and
+//! `icons changed <n> <m>`, to a shell that said `hello`, when a copy it
+//! did not ask for changed Lumen's folder. An `icons` reply with no `icons`
+//! asked is that event.
 //!
 //! Version 2 (M5) added Guard's and S1's fields to `status`, which the
 //! shell had read through Homebrew Channel's `exec` and a script before,

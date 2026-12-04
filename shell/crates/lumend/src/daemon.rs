@@ -13,9 +13,11 @@
 //! Each part starts only if lumend.conf switches it on. A part that fails
 //! says so in the log and the status file and stops; the others go on.
 //!
-//! The icon copy runs when the bus comes up, at the shell's `icons` (one in
-//! `ICONS_ASK_GAP` at most), and when the file-mode walk finds Lumen's
-//! folder without one, as an install leaves it (`AutoIcons` paces those).
+//! The icon copy runs when the bus comes up, at the shell's `icons`, and
+//! when the file-mode walk finds Lumen's folder without one, as an install
+//! leaves it (`AutoIcons` paces those); never two starts within
+//! `ICONS_PACE`. A copy the shell did not ask for that changes the folder
+//! is told to it unasked (`icons changed`), so it lists again.
 //!
 //! The kill switch (`/var/luna/preferences/lumen_disable`) is watched: when
 //! it appears lumend takes its stand-ins away and its socket out of the jail,
@@ -67,8 +69,13 @@ const MAX_REQUESTS: usize = 20;
 /// Requests of one kind that may wait for the same slow answer (a copy, a
 /// Privacy read); one more is too fast.
 const MAX_WAITING: usize = 4;
-/// The least time between the end of one icon copy and a copy the shell's
-/// `icons` starts: inside it the shell hears `icons recent`.
+/// The least time between the starts of two icon copies, whatever came of
+/// the first: a shell's `icons` inside it hears the last answer again, so
+/// one that keeps finding the copy busy can't spin threads, log lines or
+/// status rewrites.
+const ICONS_PACE: Duration = Duration::from_secs(5);
+/// How long a copy that worked answers the shell's `icons` with `icons
+/// recent`, while Lumen's folder still holds it.
 const ICONS_ASK_GAP: Duration = Duration::from_secs(30);
 /// How long a Privacy read answers `status` before another is made.
 const PRIVACY_FRESH: Duration = Duration::from_secs(5);
@@ -205,8 +212,10 @@ pub struct Daemon {
     /// The shell's `icons` requests the copy under way answers, one each.
     icons_waiting: Vec<u64>,
     icons_after_modes: bool,
-    /// When the last copy ended, for `ICONS_ASK_GAP`.
-    icons_ended: Option<Instant>,
+    /// When the last copy started, for `ICONS_PACE`.
+    icons_started: Option<Instant>,
+    /// When the last copy ended, and its answer.
+    icons_last: Option<(Instant, Icons)>,
     icons_auto: AutoIcons,
     /// The copy under way is the walk's.
     icons_auto_running: bool,
@@ -332,7 +341,8 @@ impl Daemon {
             icons_busy: false,
             icons_waiting: Vec::new(),
             icons_after_modes: false,
-            icons_ended: None,
+            icons_started: None,
+            icons_last: None,
             icons_auto: AutoIcons::default(),
             icons_auto_running: false,
             icons_again: false,
@@ -587,8 +597,17 @@ impl Daemon {
         }
     }
 
+    /// When `ICONS_PACE` allows the next copy, if not yet at `now`.
+    fn icons_paced(&self, now: Instant) -> Option<Instant> {
+        self.icons_started
+            .map(|t| t + ICONS_PACE)
+            .filter(|when| now < *when)
+    }
+
     /// An icon copy, unless one is under way; `reply_to` is a shell request
-    /// it answers, with the one under way if there is one.
+    /// it answers, with the one under way if there is one. Inside
+    /// `ICONS_PACE` none starts: the asks waiting hear the last answer, and
+    /// the walk looks again once the pace allows.
     fn start_icons(&mut self, reply_to: Option<u64>) {
         if let Some(id) = reply_to {
             self.icons_waiting.push(id);
@@ -596,10 +615,20 @@ impl Daemon {
         if self.icons_busy {
             return;
         }
+        let now = Instant::now();
+        if let Some(when) = self.icons_paced(now) {
+            let last = self.icons_last.map_or(Icons::Busy, |(_, answer)| answer);
+            for id in std::mem::take(&mut self.icons_waiting) {
+                self.conn.send(id, &Reply::Icons(last));
+            }
+            self.at_most(when, Timer::IconsAuto);
+            return;
+        }
         let Some(bus) = self.bus.clone() else {
             self.finish_icons(Ok(Icons::Busy));
             return;
         };
+        self.icons_started = Some(now);
         self.icons_busy = true;
         let (root, tx) = (self.root.clone(), self.tx.clone());
         let spawned = std::thread::Builder::new()
@@ -617,46 +646,83 @@ impl Daemon {
 
     fn finish_icons(&mut self, result: Result<Icons, (IconsFault, String)>) {
         self.icons_busy = false;
-        self.note("icons", icons::describe(&result));
+        let line = icons::describe(&result);
         let answer = match result {
             Ok(icons) => icons,
             Err((fault, _)) => Icons::Failed(fault),
         };
-        if answer != Icons::Busy {
-            self.icons_ended = Some(Instant::now());
+        // A busy copy changed nothing: the log, not the status file.
+        if answer == Icons::Busy {
+            say!("{line}");
+        } else {
+            self.note("icons", line);
         }
-        for id in std::mem::take(&mut self.icons_waiting) {
-            self.conn.send(id, &Reply::Icons(answer));
+        self.icons_last = Some((Instant::now(), answer));
+        let waiting = std::mem::take(&mut self.icons_waiting);
+        for id in &waiting {
+            self.conn.send(*id, &Reply::Icons(answer));
+        }
+        // A copy the shell did not ask for (the walk's, the bus's) changed
+        // what it may show: told unasked, the shell lists again.
+        if waiting.is_empty() && matches!(answer, Icons::Changed { .. }) {
+            self.tell_shell(&Reply::Icons(answer));
         }
         let mut again = std::mem::take(&mut self.icons_again);
         if std::mem::take(&mut self.icons_auto_running) {
-            let made = matches!(answer, Icons::Changed { .. } | Icons::Unchanged);
-            self.icons_auto.ended(made);
-            // One that changed Lumen's folder wakes the walk; one that
-            // failed may not, so it looks again when its pace allows.
-            again |= !made;
+            match answer {
+                // One that changed Lumen's folder wakes the walk.
+                Icons::Changed { .. } | Icons::Unchanged => self.icons_auto.ended(true),
+                // Another copy held the lock (a `lumend icons`, the old
+                // script): no failure, so no backoff; it looks again soon.
+                Icons::Busy => again = true,
+                // One that failed may not wake it, so it looks again when
+                // its backoff allows.
+                _ => {
+                    self.icons_auto.ended(false);
+                    again = true;
+                }
+            }
         }
         if again {
             self.auto_icons();
         }
     }
 
-    /// The shell's `icons`: a copy, unless one ended within
-    /// `ICONS_ASK_GAP`. One under way answers it too.
+    /// A line the shell did not ask for, to the connection that said
+    /// `hello`, if it is still the current one.
+    fn tell_shell(&self, reply: &Reply) {
+        if let Some(id) = self.link.as_ref().and_then(|l| l.hello) {
+            self.conn.send(id, reply);
+        }
+    }
+
+    /// The shell's `icons`. One copy under way answers it; inside
+    /// `ICONS_PACE` it hears the last answer again; a copy that worked
+    /// within `ICONS_ASK_GAP` and is still in Lumen's folder answers
+    /// `recent`; anything else starts a copy.
     fn ask_icons(&mut self, id: u64, now: Instant) {
         if !self.on(Part::Icons) {
             self.conn.send(id, &Reply::Icons(Icons::Off));
-        } else if self.icons_waiting.len() >= MAX_WAITING {
-            self.refuse(id, Refusal::TooFast);
-        } else if !self.icons_busy
-            && self
-                .icons_ended
-                .is_some_and(|t| now.duration_since(t) < ICONS_ASK_GAP)
-        {
-            self.conn.send(id, &Reply::Icons(Icons::Recent));
-        } else {
-            self.start_icons(Some(id));
+            return;
         }
+        if self.icons_waiting.len() >= MAX_WAITING {
+            self.refuse(id, Refusal::TooFast);
+            return;
+        }
+        if !self.icons_busy {
+            if let (Some(_), Some((_, last))) = (self.icons_paced(now), self.icons_last) {
+                self.conn.send(id, &Reply::Icons(last));
+                return;
+            }
+            if let Some((ended, Icons::Changed { .. } | Icons::Unchanged)) = self.icons_last
+                && now.duration_since(ended) < ICONS_ASK_GAP
+                && icons::has_copy(&self.root) == Ok(true)
+            {
+                self.conn.send(id, &Reply::Icons(Icons::Recent));
+                return;
+            }
+        }
+        self.start_icons(Some(id));
     }
 
     /// The walk's own copy, when Lumen's folder has none: an install
@@ -683,7 +749,11 @@ impl Daemon {
             }
         }
         let now = Instant::now();
-        match self.icons_auto.may_start(now) {
+        let allowed = self
+            .icons_auto
+            .may_start(now)
+            .and_then(|()| self.icons_paced(now).map_or(Ok(()), Err));
+        match allowed {
             Ok(()) => {
                 say!("icons: no copy in Lumen's folder; making one");
                 self.icons_auto.started(now);
@@ -1337,6 +1407,10 @@ mod tests {
             }
             std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::write(app.join("appinfo.json"), "{}").unwrap();
+            // Root's own folder: the copy's lock and the status file.
+            std::fs::create_dir_all(root.path(DIR)).unwrap();
+            std::fs::set_permissions(root.path(DIR), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
             let mut conf = Conf::default();
             for part in parts {
                 conf.set(*part, true);
@@ -1403,6 +1477,45 @@ mod tests {
         fn fire(&mut self, timer: Timer) {
             self.d.timers.retain(|_, t| *t != timer);
             self.d.on_timer(timer);
+        }
+
+        /// The last copy started and ended `d` ago.
+        fn copied_ago(&mut self, d: Duration) {
+            self.d.icons_started = Some(ago(d));
+            if let Some((_, answer)) = self.d.icons_last {
+                self.d.icons_last = Some((ago(d), answer));
+            }
+            if self.d.icons_auto.last.is_some() {
+                self.d.icons_auto.last = Some(ago(d));
+            }
+        }
+
+        /// The link made, with the shell's connection `id` greeted.
+        fn greeted(&mut self, id: u64) -> BufReader<UnixStream> {
+            let socket = crate::link::JailSocket::at(&self.base.join("s.sock"));
+            self.d.link = Some(Link {
+                socket,
+                stop: Arc::new(AtomicBool::new(false)),
+                hello: None,
+                requests: Vec::new(),
+            });
+            let mut shell = self.shell(id);
+            self.d
+                .on_link(LinkEvent::Request(id, Request::Hello { version: VERSION }));
+            assert_eq!(line(&mut shell), Reply::Hello { version: VERSION }.line());
+            shell
+        }
+
+        /// Another copy holds the lock, until the file is dropped.
+        fn hold_lock(&self) -> File {
+            let file = File::create(
+                self.d
+                    .root
+                    .path(&format!("{DIR}/{}", crate::paths::ICONS_LOCK_NAME)),
+            )
+            .unwrap();
+            file.try_lock().unwrap();
+            file
         }
     }
 
@@ -1749,7 +1862,7 @@ mod tests {
         assert!(!tv.d.icons_busy);
         let at = tv.timer(&Timer::IconsAuto).expect("a copy later");
         assert!(at <= Instant::now() + AutoIcons::MIN_GAP);
-        tv.d.icons_auto.last = Some(ago(11 * SECOND));
+        tv.copied_ago(11 * SECOND);
         tv.fire(Timer::IconsAuto);
         assert!(tv.d.icons_busy);
         tv.worker_done();
@@ -1795,7 +1908,7 @@ mod tests {
         assert!(!tv.d.icons_busy);
         assert_eq!(tv.timer(&Timer::IconsAuto), Some(at));
         // The next one fails too: twice as long.
-        tv.d.icons_auto.last = Some(ago(61 * SECOND));
+        tv.copied_ago(61 * SECOND);
         tv.fire(Timer::IconsAuto);
         tv.worker_done();
         assert_eq!(tv.d.icons_auto.fails, 2);
@@ -1821,16 +1934,160 @@ mod tests {
         assert_eq!(line(&mut shell), made);
         assert_eq!(line(&mut shell), made);
         assert_eq!(tv.copies(), 1);
-        // Moments later: no copy.
+        // Inside the pace: the last answer again, and no copy.
+        tv.d.ask_icons(7, Instant::now());
+        assert_eq!(line(&mut shell), made);
+        assert!(!tv.d.icons_busy);
+        // Past it, the copy that worked is still there: recent.
+        tv.copied_ago(ICONS_PACE + SECOND);
         tv.d.ask_icons(7, Instant::now());
         assert_eq!(line(&mut shell), Reply::Icons(Icons::Recent).line());
         assert!(!tv.d.icons_busy);
         // Once the gap has passed: a copy.
-        tv.d.icons_ended = Some(ago(ICONS_ASK_GAP + SECOND));
+        tv.copied_ago(ICONS_ASK_GAP + SECOND);
         tv.d.ask_icons(7, Instant::now());
         tv.worker_done();
         assert_eq!(line(&mut shell), Reply::Icons(Icons::Unchanged).line());
         assert_eq!(tv.copies(), 2);
+    }
+
+    #[test]
+    fn recent_is_only_a_copy_that_worked_and_is_still_in_lumens_folder() {
+        let mut tv = Tv::new(&[Part::Icons]);
+        let mut shell = tv.shell(7);
+        // A copy that failed: the next ask past the pace copies again.
+        tv.bus.replies.lock().unwrap().clear();
+        tv.bus
+            .reply(bus::LAUNCH_POINTS, Ok(json!({"returnValue": false})));
+        tv.d.ask_icons(7, Instant::now());
+        tv.worker_done();
+        assert_eq!(
+            line(&mut shell),
+            Reply::Icons(Icons::Failed(IconsFault::Luna)).line()
+        );
+        tv.bus.replies.lock().unwrap().clear();
+        tv.bus.reply(
+            bus::LAUNCH_POINTS,
+            Ok(json!({"returnValue": true, "launchPoints": []})),
+        );
+        tv.copied_ago(ICONS_PACE + SECOND);
+        tv.d.ask_icons(7, Instant::now());
+        assert!(tv.d.icons_busy, "a copy, not recent");
+        tv.worker_done();
+        assert!(line(&mut shell).starts_with("icons changed"));
+        // One that worked, but an install took it away since: a copy too.
+        std::fs::remove_dir_all(tv.app().join(icons::OUT)).unwrap();
+        tv.copied_ago(ICONS_PACE + SECOND);
+        tv.d.ask_icons(7, Instant::now());
+        assert!(tv.d.icons_busy, "a copy, not recent");
+        tv.worker_done();
+        assert!(line(&mut shell).starts_with("icons changed"));
+        assert_eq!(tv.copies(), 3);
+    }
+
+    #[test]
+    fn a_busy_copy_is_logged_not_noted_paced_and_no_failure_for_the_walk() {
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes]);
+        let mut shell = tv.shell(7);
+        let held = tv.hold_lock();
+        // The walk's copy finds the lock held: no backoff, a look soon.
+        tv.d.walk_modes();
+        tv.worker_done();
+        assert_eq!(tv.d.icons_auto.fails, 0);
+        assert!(!tv.d.last.contains_key("icons"), "no status rewrite");
+        let at = tv.timer(&Timer::IconsAuto).expect("looks again");
+        assert!(at <= Instant::now() + AutoIcons::MIN_GAP);
+        // The shell's asks inside the pace hear busy and start nothing.
+        for _ in 0..3 {
+            tv.d.ask_icons(7, Instant::now());
+            assert_eq!(line(&mut shell), Reply::Icons(Icons::Busy).line());
+        }
+        assert!(!tv.d.icons_busy);
+        assert_eq!(tv.copies(), 0, "a busy copy asks luna nothing");
+        // The lock let go and the pace past, the walk copies.
+        drop(held);
+        tv.copied_ago(AutoIcons::MIN_GAP + SECOND);
+        tv.fire(Timer::IconsAuto);
+        tv.worker_done();
+        assert_eq!(icons::has_copy(&tv.d.root), Ok(true));
+        assert!(tv.d.last["icons"].starts_with("icons: changed"));
+    }
+
+    #[test]
+    fn a_copy_the_shell_did_not_ask_for_is_told_to_it_unasked() {
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes, Part::Link]);
+        let mut shell = tv.greeted(7);
+        tv.d.walk_modes();
+        tv.worker_done();
+        assert_eq!(
+            line(&mut shell),
+            Reply::Icons(Icons::Changed {
+                copied: 0,
+                refused: 0
+            })
+            .line()
+        );
+        // One it asked for is its answer, once, not an event too.
+        std::fs::remove_dir_all(tv.app().join(icons::OUT)).unwrap();
+        tv.copied_ago(ICONS_ASK_GAP + SECOND);
+        tv.d.on_link(LinkEvent::Request(7, Request::Icons));
+        tv.worker_done();
+        assert!(line(&mut shell).starts_with("icons changed"));
+        // One that changed nothing, or found the lock held, is not told.
+        tv.copied_ago(ICONS_ASK_GAP + SECOND);
+        tv.d.start_icons(None);
+        tv.worker_done();
+        assert_eq!(tv.d.icons_last.map(|(_, a)| a), Some(Icons::Unchanged));
+        let held = tv.hold_lock();
+        tv.copied_ago(ICONS_ASK_GAP + SECOND);
+        tv.d.start_icons(None);
+        tv.worker_done();
+        assert_eq!(tv.d.icons_last.map(|(_, a)| a), Some(Icons::Busy));
+        drop(held);
+        tv.d.on_link(LinkEvent::Request(7, Request::Leaving));
+        assert_eq!(line(&mut shell), Reply::Leaving.line(), "nothing before it");
+        // A connection that hasn't said hello hears nothing unasked.
+        tv.d.on_link(LinkEvent::Up(8));
+        let mut other = tv.shell(8);
+        std::fs::remove_dir_all(tv.app().join(icons::OUT)).unwrap();
+        tv.copied_ago(ICONS_ASK_GAP + SECOND);
+        tv.d.start_icons(None);
+        tv.worker_done();
+        assert!(matches!(tv.d.icons_last, Some((_, Icons::Changed { .. }))));
+        tv.d.on_link(LinkEvent::Request(8, Request::Hello { version: VERSION }));
+        assert_eq!(line(&mut other), Reply::Hello { version: VERSION }.line());
+    }
+
+    #[test]
+    fn requests_need_hello_first_and_too_many_close_the_connection() {
+        let mut tv = Tv::new(&[Part::Icons, Part::Link]);
+        tv.greeted(7);
+        // A new connection: its requests before hello are refused.
+        tv.d.on_link(LinkEvent::Up(8));
+        let mut shell = tv.shell(8);
+        tv.d.on_link(LinkEvent::Request(8, Request::Icons));
+        assert_eq!(line(&mut shell), Reply::Error(Refusal::Unknown).line());
+        assert_eq!(tv.d.conn.current(), None);
+        // Another version is refused.
+        tv.d.on_link(LinkEvent::Up(9));
+        let mut shell = tv.shell(9);
+        tv.d.on_link(LinkEvent::Request(9, Request::Hello { version: 1 }));
+        assert_eq!(line(&mut shell), Reply::Error(Refusal::Version).line());
+        // Greeted, it is answered, up to MAX_REQUESTS in ten seconds.
+        tv.d.on_link(LinkEvent::Up(10));
+        let mut shell = tv.shell(10);
+        tv.d.on_link(LinkEvent::Request(10, Request::Hello { version: VERSION }));
+        assert_eq!(line(&mut shell), Reply::Hello { version: VERSION }.line());
+        if let Some(link) = &mut tv.d.link {
+            link.requests.clear();
+        }
+        for _ in 0..MAX_REQUESTS {
+            tv.d.on_link(LinkEvent::Request(10, Request::Leaving));
+            assert_eq!(line(&mut shell), Reply::Leaving.line());
+        }
+        tv.d.on_link(LinkEvent::Request(10, Request::Leaving));
+        assert_eq!(line(&mut shell), Reply::Error(Refusal::TooFast).line());
+        assert_eq!(tv.d.conn.current(), None, "the connection is closed");
     }
 
     #[test]

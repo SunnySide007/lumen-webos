@@ -140,6 +140,17 @@ pub fn make(root: &Root) -> Result<JailSocket, String> {
 }
 
 impl JailSocket {
+    /// A socket bound at `path`, for the daemon's tests, which make no jail.
+    #[cfg(test)]
+    pub(crate) fn at(path: &Path) -> Self {
+        Self {
+            listener: Arc::new(UnixListener::bind(path).unwrap()),
+            shell_uid: crate::sys::os::euid(),
+            shell_gid: 0,
+            ids: ((0, 0), (0, 0)),
+        }
+    }
+
     /// Whether the jail still shows this socket where the shell looks (a
     /// reinstall of Lumen may have made a new jail).
     pub fn still_there(&self, root: &Root) -> bool {
@@ -286,6 +297,11 @@ pub fn serve<E: From<LinkEvent> + Send + 'static>(
         }
         let id = NEXT_CONN.fetch_add(1, Ordering::SeqCst);
         conn.replace(id, stream);
+        // Up before the reader starts: the daemon forgets the old
+        // connection's `hello` on it, so the new one's must come after.
+        if events.send(LinkEvent::Up(id).into()).is_err() {
+            return;
+        }
         let events_for_reader = events.clone();
         let spawned = std::thread::Builder::new()
             .name("link-read".to_owned())
@@ -293,10 +309,7 @@ pub fn serve<E: From<LinkEvent> + Send + 'static>(
             .spawn(move || read_loop(id, reader, &events_for_reader));
         if spawned.is_err() {
             conn.drop_conn(id);
-            continue;
-        }
-        if events.send(LinkEvent::Up(id).into()).is_err() {
-            return;
+            let _ = events.send(LinkEvent::Down(id, "no thread to read it".to_owned()).into());
         }
     }
 }
