@@ -18,27 +18,38 @@
     gate.py rerun DIR                       a report folder's run<N>.json,
                                             front<N>.json or home-*.json and
                                             its summary.json, again, from
-                                            the logs it saved, keeping each
-                                            file it replaces the first time
-                                            as <name>.before-rerun
+                                            the logs it saved; the first
+                                            rerun keeps the bench's own as
+                                            <name>.before-rerun, listed in
+                                            before-rerun.txt
 
 Exit status: 0 done, or every limit held; 1 a limit failed; 2 a usage
-error, a summary or baseline that does not read as a JSON object
-(`check`), or for `rerun` no saved logs or a report the bench did not
-finish; 7 not comparable: runs of more than one platform (`combine`,
-`rerun`), or a summary and a baseline of different platforms or patterns,
-or either one without a platform (`check`, which says why in one line
-instead of the table). tools/bench.sh's run, front and apps pass on 7
-from `combine`: no summary.json, and no gate.
+error, a summary or baseline that does not read as a JSON object or has
+a value of the wrong kind (`check`), or for `rerun` no saved logs, a
+saved file that does not read, or a report the bench did not finish; 7
+not comparable: runs of more than one platform (`combine`, `rerun`), or a
+summary and a baseline of different platforms or patterns, or either one
+without a platform (`check`, which says why in one line instead of the
+table). tools/bench.sh's run, front and apps pass on 7 from `combine`: no
+summary.json, and no gate.
 
 `rerun` works only on a report the bench finished: its bench.log ends
-`done (exit 0)`. A report that stopped early (a person pressed, an
-automatic undo, no key, a failure) has the runs before the stop and no
-summary, and a summary of those alone would pass a gate the bench never
-reached. A report whose bench.log has no such last line (the bench was
-killed) is taken only if every run, trip or press its run.txt planned
-saved its logs. A planned one with no logs counts in the summary's `runs`
-and is listed in its `missing`, so the gate's "measured" row fails.
+`done (exit 0)`, or `done (exit 7)`, which the bench says after every run
+when the runs make no summary (and `rerun` then finds them mixed again,
+unless the logs say otherwise now). A report that stopped early (a person
+pressed, an automatic undo, no key, a failure) has the runs before the
+stop and no summary, and a summary of those alone would pass a gate the
+bench never reached. A report whose bench.log has no such last line (the
+bench was killed) is taken only if every run, trip or press its run.txt
+planned saved its logs. A planned one with no logs counts in the
+summary's `runs` and is listed in its `missing`, so the gate's
+"measured" row fails.
+
+The first rerun of a folder copies each file it is about to replace to
+<name>.before-rerun and writes before-rerun.txt: `kept NAME` for those,
+`none NAME` for those the bench had not written. Later reruns keep
+nothing, so the copies stay the bench's own, and a file that was not
+there at first is never taken for one.
 
 `run` reads tools/frame-stats.sh's text (its bursts and key presses
 sections) for the frames, and the run's own log lines (from its launch on)
@@ -101,7 +112,12 @@ NUMBER = r'([0-9]+(?:\.[0-9]+)?)'
 START = re.compile(r'\] start: (sdl|wayland) (.*)')
 # bench.log's last line, from tools/bench.sh's cleanup (its `say`).
 DONE = re.compile(r'done \(exit ([0-9]+)\)$')
+# The bench's statuses after every run, trip or press: 0, and 7 from its
+# `summarize` when the runs were of two platforms (remake says so again).
+FINISHED = (0, NOT_COMPARABLE)
 BEFORE = '.before-rerun'
+# The first rerun's record of what it kept (keep_first).
+KEPT = 'before-rerun.txt'
 
 
 class Mixed(ValueError):
@@ -278,6 +294,32 @@ def combine(runs, pattern=None, platform=None, names=None):
     if any('yielded' in r for r in runs):
         out['yielded'] = True
     return out
+
+
+# What `check` reads of a summary or baseline, by kind; null is a number
+# not measured.
+NUMBERS = ('runs', 'avg_frame_ms', 'skipped_per_10s', 'startup_ms', 'rss_kb', 'idle_cpu_pct',
+           'target5_ms', 'fade_skipped', 'slow_frames')
+NUMBER_LISTS = ('avg_frame_ms_all', 'target5_ms_all')
+STRINGS = ('pattern', 'platform')
+
+
+def wrong_kind(data):
+    """The first value `check` reads that is of the wrong kind (a string
+    for a number, a number for a list), or None: such a summary or baseline
+    is not one, rather than a limit that failed."""
+    for k in NUMBERS:
+        if data.get(k) is not None and not is_number(data[k]):
+            return f'"{k}" is {json.dumps(data[k])}, not a number'
+    for k in NUMBER_LISTS:
+        if k in data and not (isinstance(data[k], list) and all(map(is_number, data[k]))):
+            return f'"{k}" is {json.dumps(data[k])}, not a list of numbers'
+    for k in STRINGS:
+        if k in data and not isinstance(data[k], str):
+            return f'"{k}" is {json.dumps(data[k])}, not a string'
+    if data.get('complete') is not None and not isinstance(data['complete'], bool):
+        return f'"complete" is {json.dumps(data["complete"])}, not true or false'
+    return None
 
 
 def refusal(summary, baseline):
@@ -509,7 +551,7 @@ def remake(d):
             raise Unfinished(f'bench.log does not end `done (exit 0)`, and of the '
                              f'{len(planned)} {NOUNS[pattern]} run.txt planned, '
                              f'{", ".join(missing)} saved no logs: the bench stopped early')
-    elif status != 0:
+    elif status not in FINISHED:
         raise Unfinished(f'bench.log ends `done (exit {status})`: the bench stopped early, '
                          f'and a summary of the {NOUNS[pattern]} before the stop would pass '
                          'a gate the bench never reached')
@@ -563,23 +605,53 @@ def remake(d):
     return pattern, files, summary
 
 
-def keep_and_write(path, data):
-    """`data` into `path`, keeping the file it replaces as path + BEFORE
-    unless an earlier rerun kept one: that copy is the bench's own."""
-    if os.path.isfile(path) and not os.path.exists(path + BEFORE):
-        shutil.copyfile(path, path + BEFORE)
-    write_json(path, data)
+def keep_first(d, names):
+    """At a folder's first rerun, each of `names` the bench wrote is kept
+    as <name>.before-rerun, and KEPT says which were kept and which the
+    bench had not written. Returns (kept, absent), or None at a later
+    rerun, which keeps nothing: the copies are the bench's own, and a file
+    that was not there then is a rerun's now."""
+    record = os.path.join(d, KEPT)
+    if os.path.exists(record):
+        return None
+    kept, absent = [], []
+    for name in names:
+        path = os.path.join(d, name)
+        if os.path.isfile(path):
+            shutil.copyfile(path, path + BEFORE)
+            kept.append(name)
+        else:
+            absent.append(name)
+    with open(record, 'w', encoding='utf-8', newline='\n') as f:
+        f.write("# gate.py rerun, the first: the bench's own files, kept as "
+                f'<name>{BEFORE}, and those it had not written\n')
+        f.writelines([f'kept {n}\n' for n in kept] + [f'none {n}\n' for n in absent])
+    return kept, absent
 
 
 def rerun(d):
     """remake(d), then its files and summary.json written where
-    tools/bench.sh writes them, each old one kept (keep_and_write). Nothing
-    is written when remake raises. Returns (pattern, file names, summary)."""
+    tools/bench.sh writes them, the bench's own kept first (keep_first).
+    Nothing is written when remake raises. Returns (pattern, file names,
+    summary, keep_first's answer)."""
     pattern, files, summary = remake(d)
+    kept = keep_first(d, list(files) + ['summary.json'])
     for name, data in files.items():
-        keep_and_write(os.path.join(d, name), data)
-    keep_and_write(os.path.join(d, 'summary.json'), summary)
-    return pattern, list(files), summary
+        write_json(os.path.join(d, name), data)
+    write_json(os.path.join(d, 'summary.json'), summary)
+    return pattern, list(files), summary, kept
+
+
+def said_kept(kept):
+    """rerun's words on what it kept."""
+    if kept is None:
+        return f"the bench's own files were kept by the first rerun ({KEPT})"
+    parts = []
+    if kept[0]:
+        parts.append(f'the old ones kept as *{BEFORE}: {" ".join(kept[0])}')
+    if kept[1]:
+        parts.append(f'not there before: {" ".join(kept[1])}')
+    return '; '.join(parts) + f' ({KEPT})'
 
 
 def flags(args, known):
@@ -654,31 +726,46 @@ def main(argv):
             if not isinstance(said[-1], dict):
                 print(f'gate.py check: {path}: not a JSON object', file=sys.stderr)
                 return 2
+            odd = wrong_kind(said[-1])
+            if odd:
+                print(f'gate.py check: {path}: a value of the wrong kind: {odd}', file=sys.stderr)
+                return 2
         summary, baseline = said
-        why = refusal(summary, baseline)
+        try:
+            why = refusal(summary, baseline)
+            rows = [] if why else check(summary, baseline)
+            text = table(rows)
+        except (TypeError, AttributeError, KeyError) as e:
+            # A string where a number belongs, a number for a list: not a
+            # limit that failed.
+            print(f'gate.py check: a value of the wrong kind in {rest[0]} or {rest[1]}: '
+                  f'{type(e).__name__}: {e}', file=sys.stderr)
+            return 2
         if why:
             print(f'not comparable: {why}')
             return NOT_COMPARABLE
-        rows = check(summary, baseline)
-        print(table(rows))
+        print(text)
         return 0 if all(ok for *_, ok in rows) else 1
     if cmd == 'rerun' and len(rest) == 1:
         if not os.path.isdir(rest[0]):
             print(f'gate.py rerun: no such folder: {rest[0]}', file=sys.stderr)
             return 2
         try:
-            pattern, names, summary = rerun(rest[0])
-        except LookupError as e:
-            print(f'gate.py rerun: {e}; nothing written', file=sys.stderr)
-            return 2
+            pattern, names, summary, kept = rerun(rest[0])
         except Mixed as e:
             print(f'gate.py rerun: {e}; nothing written', file=sys.stderr)
             return NOT_COMPARABLE
+        except LookupError as e:
+            print(f'gate.py rerun: {e}; nothing written', file=sys.stderr)
+            return 2
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as e:
+            print(f'gate.py rerun: a saved file that does not read: {type(e).__name__}: {e}',
+                  file=sys.stderr)
+            return 2
         missing = summary.get('missing', [])
         print(f'rerun: {len(names)} of the {pattern} pattern, platform '
               f'{summary.get("platform") or "none"}: {" ".join(names)} and summary.json written'
-              f'{"; no logs for " + " ".join(missing) if missing else ""}'
-              f' (the old ones kept as *{BEFORE})')
+              f'{"; no logs for " + " ".join(missing) if missing else ""}; {said_kept(kept)}')
         return 0
     print(__doc__.strip(), file=sys.stderr)
     return 2

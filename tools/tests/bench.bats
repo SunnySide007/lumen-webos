@@ -331,8 +331,10 @@ EOF
     [[ "$output" == *"| runs measured | 1 of 1 | all | pass |"* ]]
     grep -q '"platform": "wayland"' "$TMP/report/summary.json"
     grep -q '"startup_ms": 440.0' "$TMP/report/run1.json"
-    # The summary it replaced is kept.
+    # The summary it replaced is kept, and the record says so.
     grep -q '"avg_frame_ms": 17.0}' "$TMP/report/summary.json.before-rerun"
+    grep -qx 'kept summary.json' "$TMP/report/before-rerun.txt"
+    grep -qx 'none run1.json' "$TMP/report/before-rerun.txt"
     # No saved logs: nothing to make, and no gate.
     mkdir "$TMP/empty"
     run sh "$BENCH" gate --rerun "$TMP/empty" "$TMP/base.json"
@@ -356,6 +358,31 @@ EOF
     [[ "$output" == *'bench.log ends `done (exit 4)`: the bench stopped early'* ]]
     [ ! -e "$TMP/report/summary.json" ]
     [ ! -e "$TMP/report/run1.json" ]
+}
+
+@test "summarize leaves no summary behind a combine that refuses, and stops with its status" {
+    mkdir "$TMP/r"
+    # bench.sh's functions: with no command it prints its usage and returns.
+    # The job is a fake combine, run by sh -c.
+    script='into_dir=$1 job=$2; set --; . "$0" >/dev/null; OUT=$into_dir; summarize "$into_dir" sh -c "$job"; echo summarized'
+    run sh -c "$script" "$BENCH" "$TMP/r" 'echo "{\"partial\""; exit 7'
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"no summary.json: the runs make none (exit 7), so no gate"* ]]
+    [[ "$output" != *summarized* ]]
+    [ ! -e "$TMP/r/summary.json" ]
+    [ ! -e "$TMP/r/summary.json.new" ]
+    grep -q 'no summary.json: the runs make none (exit 7)' "$TMP/r/bench.log"
+    # One that goes through puts its summary in place whole.
+    run sh -c "$script" "$BENCH" "$TMP/r" 'echo "{\"runs\": 2}"'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *summarized* ]]
+    [ "$(cat "$TMP/r/summary.json")" = '{"runs": 2}' ]
+    [ ! -e "$TMP/r/summary.json.new" ]
+    # A refusal then leaves that summary as it was.
+    run sh -c "$script" "$BENCH" "$TMP/r" 'echo "{}"; exit 7'
+    [ "$status" -eq 7 ]
+    [ "$(cat "$TMP/r/summary.json")" = '{"runs": 2}' ]
+    [ ! -e "$TMP/r/summary.json.new" ]
 }
 
 @test "a summary that does not read is exit 2, not a failed limit" {

@@ -77,8 +77,9 @@
 #                                      said); --rerun first makes DIR's
 #                                      run<N>.json and summary.json again from
 #                                      its logs, only for a report the bench
-#                                      finished (exit 2 if not), keeping the
-#                                      old files as *.before-rerun
+#                                      finished (exit 2 if not, or if DIR has
+#                                      no saved logs); the first rerun keeps
+#                                      the bench's own files as *.before-rerun
 #   tools/bench.sh with-lock CMD ...   run CMD holding the TV lock (for TV jobs
 #                                      outside bench.sh, such as a Guard trial)
 #
@@ -985,7 +986,9 @@ baseline_name() {
 
 # $1/summary.json from the command after it, through summary.json.new: a
 # combine that refuses (exit 7, runs of more than one platform) leaves no
-# summary.json, empty or old, and the bench stops with its status.
+# empty summary.json and no summary.json.new, and the bench stops with its
+# status. A summary.json already there (none in a fresh report) is left as
+# it was.
 summarize() {
     into=$1
     shift

@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bench'))
 
@@ -455,12 +456,56 @@ class Rerun(unittest.TestCase):
         self.assertNotIn('pattern', s)
         self.assertNotIn('missing', s)
         self.assertTrue(oks(gate.check(s, self.BASE))['runs measured'])
-        # What the rerun replaced is kept, once: the copy is the bench's own.
+        # The first rerun keeps the bench's own files, and says which it
+        # had not written.
+        self.assertIn('the old ones kept as *.before-rerun: run1.json summary.json; '
+                      'not there before: run2.json (before-rerun.txt)', out)
         self.assertEqual(self.got('summary.json.before-rerun'), json.loads(old))
         self.assertEqual(self.got('run1.json.before-rerun'), {'avg_frame_ms': 21.61})
         self.assertFalse(self.there('run2.json.before-rerun'), 'run2.json was not there')
-        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        with open(os.path.join(self.dir, 'before-rerun.txt'), encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines()[1:],
+                             ['kept run1.json', 'kept summary.json', 'none run2.json'])
+        # A second rerun keeps nothing: run2.json is the first rerun's now,
+        # not the bench's, and the copies stay the bench's own.
+        rc, out, _ = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, 0)
+        self.assertIn("the bench's own files were kept by the first rerun", out)
+        self.assertFalse(self.there('run2.json.before-rerun'))
         self.assertEqual(self.got('summary.json.before-rerun'), json.loads(old))
+        self.assertEqual(self.got('run1.json.before-rerun'), {'avg_frame_ms': 21.61})
+
+    def test_done_exit_7_is_a_finished_report(self):
+        # The bench says `done (exit 7)` after every run when the runs make
+        # no summary: finished, so rerun reads them, and finds them mixed.
+        self.put('run1-stats.txt', STATS_SDL)
+        self.put('run1.log', LOG)
+        self.put('run2-stats.txt', STATS_SDL)
+        self.put('run2.log', LOG_WAYLAND)
+        self.finished('runs 2', 7)
+        rc, _, err = quiet(gate.main, ['rerun', self.dir])
+        self.assertEqual(rc, gate.NOT_COMPARABLE)
+        self.assertIn('run1.json sdl, run2.json wayland', err)
+        self.assertNotIn('stopped early', err)
+        self.assertFalse(self.there('before-rerun.txt'))
+        # Logs of one platform (a run log saved again) make a summary.
+        self.put('run2.log', LOG)
+        self.assertEqual(quiet(gate.main, ['rerun', self.dir])[0], 0)
+        self.assertEqual(self.got('summary.json')['platform'], 'sdl')
+
+    def test_a_saved_file_that_does_not_read_is_exit_2(self):
+        # Not a limit that failed (1): a file it could not read, or one of
+        # the wrong shape.
+        self.two_runs()
+        self.finished('runs 2')
+        for error, said in [(PermissionError(13, 'Permission denied'), 'PermissionError'),
+                            (TypeError('not a list'), 'TypeError: not a list')]:
+            with mock.patch.object(gate, 'remake', side_effect=error):
+                rc, _, err = quiet(gate.main, ['rerun', self.dir])
+            self.assertEqual(rc, 2, said)
+            self.assertIn('a saved file that does not read', err)
+            self.assertIn(said, err)
+        self.assertFalse(self.there('summary.json'))
 
     def test_a_report_the_bench_stopped_is_left_alone(self):
         # An automatic undo at run 3 (exit 4): the bench wrote no summary,
@@ -614,6 +659,27 @@ class CheckReads(unittest.TestCase):
             self.assertEqual(rc, 2, said)
             self.assertEqual(out, '')
             self.assertIn(said, err)
+
+    def test_a_value_of_the_wrong_kind_is_exit_2(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        run = {'platform': 'wayland', 'runs': 1, 'avg_frame_ms': 17.0,
+               'avg_frame_ms_all': [17.0], 'skipped_per_10s': 1.0, 'startup_ms': 440}
+        apps = {'pattern': 'apps', 'platform': 'sdl', 'runs': 2, 'target5_ms': 220,
+                'target5_ms_all': [218, 222]}
+        for summary, baseline in [(dict(run, avg_frame_ms='17.0'), run),
+                                  (run, dict(run, skipped_per_10s='1.0')),
+                                  (dict(apps, target5_ms_all=5), apps),
+                                  (dict(apps, runs=[2]), apps)]:
+            paths = []
+            for name, data in (('s.json', summary), ('b.json', baseline)):
+                paths.append(os.path.join(d, name))
+                with open(paths[-1], 'w', encoding='utf-8') as f:
+                    json.dump(data, f)
+            rc, out, err = quiet(gate.main, ['check'] + paths)
+            self.assertEqual(rc, 2, (summary, baseline, out))
+            self.assertEqual(out, '')
+            self.assertIn('a value of the wrong kind', err)
 
 
 class Params(unittest.TestCase):

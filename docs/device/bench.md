@@ -256,7 +256,8 @@ summary whose platform differs from the baseline's, or that either one
 lacks, or an older summary that joined two (`sdl,wayland`). A refusal is
 one line, `not comparable: <why>`, in place of the table, with its own
 exit status, 7, where a failed limit is 1 and a pass 0; a missing report
-folder, summary or baseline, or one that does not read as JSON, is 2.
+folder, summary or baseline, one that does not read as JSON, or one with a
+value of the wrong kind (a string for a number), is 2.
 `run`, `front` and `apps` whose runs are of two platforms stop with exit 7
 and write no `summary.json` (the summary goes through `summary.json.new`,
 so a refused one leaves no empty file for a later gate). Why: on the B9 the
@@ -282,17 +283,24 @@ without one). A rerun that finds runs of two platforms writes nothing
 (exit 7).
 
 A rerun is only for a report the bench finished: its `bench.log` ends
-`done (exit 0)`. A report that stopped early (exit 1, 3, 4 or 6) keeps the
-runs before the stop and has no summary, and a summary of those alone
-would pass a gate the bench never reached, so the rerun refuses it (exit
-2) and writes nothing. A `bench.log` without that last line (a bench that
-was killed) is taken only if every run, trip or press its `run.txt` planned
-(`runs N`, `N Home presses`, or two presses for each of `apps`) saved its
-logs. A planned one with no logs counts in the summary's `runs` and is
-named in its `missing`, so the "measured" row fails. Each file the rerun
-replaces, `summary.json` and the `run<N>.json`, `front<N>.json` or
-`home-*.json`, is kept the first time as `<name>.before-rerun`; a later
-rerun keeps that copy, the bench's own.
+`done (exit 0)`, or `done (exit 7)`, which the bench says after every run
+when the runs make no summary (the rerun then finds them mixed again). A
+report that stopped early (exit 1, 3, 4 or 6) keeps the runs before the
+stop and has no summary, and a summary of those alone would pass a gate
+the bench never reached, so the rerun refuses it (exit 2) and writes
+nothing. A `bench.log` without that last line (a bench that was killed) is
+taken only if every run, trip or press its `run.txt` planned (`runs N`,
+`N Home presses`, or two presses for each of `apps`) saved its logs. A
+planned one with no logs counts in the summary's `runs` and is named in
+its `missing`, so the "measured" row fails. A folder with no saved logs,
+or a saved file that does not read, is exit 2 too.
+
+The first rerun of a folder keeps each file it replaces, `summary.json`
+and the `run<N>.json`, `front<N>.json` or `home-*.json`, as
+`<name>.before-rerun`, and writes `before-rerun.txt`: `kept NAME` for
+those, `none NAME` for those the bench had not written. Later reruns keep
+nothing, so the copies stay the bench's own, and a file the first rerun
+wrote is never taken for one.
 
 The limits are the plan's, and M4's, to be tuned once the noise between
 runs is known:
