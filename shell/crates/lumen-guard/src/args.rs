@@ -14,6 +14,7 @@ usage: lumen-guard --listen ADDR:PORT --upstream ADDR:PORT --rules DIR --log DIR
                    [--tls on|off] [--tls-file FILE] [--tls-server ADDR:PORT]...
                    [--tls-name NAME] [--tls-ca FILE] [--clock-floor UNIX]
        lumen-guard --probe ADDR:PORT [--name NAME]
+       lumen-guard supervise
 
 Takes the DNS queries that reach --listen (UDP and TCP) and logs each to
 DIR/lookups.log with the verdict of the rules in --rules: a name resolves only
@@ -46,6 +47,13 @@ file, --tls says (default off).
 
 --probe asks ADDR:PORT for NAME (default lumen-probe.invalid) and exits 0 on
 any answer within 2 s, 1 otherwise.
+
+supervise is what the boot hook starts on the TV, as root: it starts Guard on
+127.0.0.2:53 from /var/lib/lumen/guard, points the TV's resolver and two nat
+rules at it once it answers, watches it every 5 s, and puts connman's
+resolver back (fail open) when Guard exits, stops answering, the mount goes,
+the kill switch appears or SIGTERM comes. One at a time; it logs to
+/var/lib/lumen/log/lumen-guard.log (docs/specs/privacy.md, \"Lumen Guard\").
 ";
 
 /// The DSCP value Guard marks its upstream packets with unless told otherwise:
@@ -93,11 +101,23 @@ pub struct Config {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Run(Box<Config>),
-    Probe { addr: SocketAddrV4, name: String },
+    Probe {
+        addr: SocketAddrV4,
+        name: String,
+    },
+    /// The boot hook's work (src/supervise): it takes no arguments.
+    Supervise,
     Help,
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| a == "supervise") {
+        return if args.len() == 1 {
+            Ok(Command::Supervise)
+        } else {
+            Err("supervise takes no arguments".to_owned())
+        };
+    }
     let (mut listen, mut upstream, mut rules, mut log, mut status) = (None, None, None, None, None);
     let (mut mode, mut mode_file, mut owner, mut learn) = (Mode::Log, None, None, None);
     let (mut dscp, mut max_log_bytes) = (DEFAULT_DSCP, DEFAULT_MAX_BYTES);
@@ -433,5 +453,14 @@ mod tests {
         assert!(parse(&args(&["--probe", "127.0.0.1:53", "--dscp", "7"])).is_err());
         assert!(parse(&args(&["--name", "x.invalid"])).is_err());
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn parses_supervise_alone() {
+        assert_eq!(parse(&args(&["supervise"])), Ok(Command::Supervise));
+        assert!(parse(&args(&["supervise", "--listen", "127.0.0.2:53"])).is_err());
+        assert!(parse(&args(&["supervise", "now"])).is_err());
+        // Only as the first word: a flag's value is never a mode.
+        assert!(parse(&args(&["--probe", "127.0.0.2:53", "supervise"])).is_err());
     }
 }

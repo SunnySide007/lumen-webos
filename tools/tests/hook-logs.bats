@@ -1,12 +1,15 @@
 #!/usr/bin/env bats
-# Where the three boot hooks log (profiles/privacy/lumen-privacy,
-# profiles/privacy/lumen-guard, takeover/lumen-home): each to its own file in
-# /var/lib/lumen/log, through the same two helpers, and never into /tmp, which
-# every app's jail shares. Each hook's own tests run it, rotation and unsafe
-# folders included; these read the code. Nothing reaches a TV.
+# Where the boot hooks log (profiles/privacy/lumen-privacy, takeover/lumen-home,
+# and Guard's supervisor, which its door profiles/privacy/lumen-guard starts):
+# each to its own file in /var/lib/lumen/log, the two hooks through the same
+# two helpers and the supervisor through their Rust twin, and never into /tmp,
+# which every app's jail shares. Each one's own tests run it, rotation and
+# unsafe folders included; these read the code. Nothing reaches a TV.
 
 ROOT="$BATS_TEST_DIRNAME/../.."
-HOOKS="profiles/privacy/lumen-privacy profiles/privacy/lumen-guard takeover/lumen-home"
+HOOKS="profiles/privacy/lumen-privacy takeover/lumen-home"
+GUARD="$ROOT/profiles/privacy/lumen-guard"
+SUPERVISE="$ROOT/shell/crates/lumen-guard/src/supervise"
 READERS="tools/guard.sh tools/privacy-hook.sh tools/takeover.sh profiles/privacy/guard-apply.sh takeover/home-apply.sh takeover/status.sh"
 
 # Fails if the command succeeds: a bare `!` never fails a bats test.
@@ -68,6 +71,34 @@ code() {
     # fails sends the run's output to /dev/null.
     flat=$(tr -s ' \n' '  ' <<<"$body")
     [[ "$flat" == *'if folder_ok "${LOGDIR%/*}" >&2 && (umask 077 && mkdir -p "$LOGDIR") && folder_ok "$LOGDIR" >&2 && { [ ! -e "$LOG" ] || mv -f "$LOG" "$LOG.1"; } && : >"$LOG"; then echo "$LOG" else'*'echo /dev/null fi }'* ]]
+}
+
+@test "Guard's door names no /tmp and leaves the log to the supervisor, which logs to its own file in /var/lib/lumen/log" {
+    not grep -n /tmp <(code "$GUARD")
+    # The door writes nothing: the supervisor makes and rotates the log.
+    not grep -n '>>' "$GUARD"
+    grep -qxF '"$BIN" supervise </dev/null >/dev/null &' "$GUARD"
+    const() {
+        sed -n "s/^pub const $1: &str = \"\(.*\)\";\$/\1/p" "$SUPERVISE/mod.rs"
+    }
+    [ "$(const LUMEN)" = /var/lib/lumen ]
+    [ "$(const LOG_DIR)" = /var/lib/lumen/log ]
+    [ "$(const LOG)" = /var/lib/lumen/log/lumen-guard.log ]
+    # No path of the supervisor's is under /tmp.
+    not grep -n '"/tmp' "$SUPERVISE"/*.rs
+    # folder_ok's three refusals, word for word the hooks'.
+    for msg in 'is not a real folder' 'is writable by others ({})' 'is owned by uid {}, not root'; do
+        grep -qF "\"{} $msg\"" "$SUPERVISE/files.rs" || {
+            echo "files.rs has no \"{} $msg\""
+            return 1
+        }
+    done
+    for msg in 'is not a real folder"' 'is writable by others ($1)"' 'is owned by uid $3, not root"'; do
+        grep -qF "echo \"\$d $msg" "$ROOT/profiles/privacy/lumen-privacy"
+    done
+    # The log folder is made root's alone, and the last log moves to .1.
+    grep -qF '.mode(0o700)' "$SUPERVISE/files.rs"
+    grep -qF 'before.push(".1");' "$SUPERVISE/files.rs"
 }
 
 @test "every reader of the hooks' logs reads them from /var/lib/lumen/log, and uninstall removes them" {

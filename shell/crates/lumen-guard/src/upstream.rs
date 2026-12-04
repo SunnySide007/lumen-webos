@@ -9,9 +9,9 @@
 //! * the TLS server could not be reached, for a backoff of 10 s, doubling
 //!   after each failure up to 5 min, after each address was tried once.
 //!
-//! Every change of route is said on stderr (the hook's log), with how long a
-//! fallback lasted and how many lookups went in clear during it, and each
-//! failure is said too. The counts go in the status file.
+//! Every change of route is said on stderr (the supervisor's log), with how
+//! long a fallback lasted and how many lookups went in clear during it, and
+//! each failure is said too. The counts go in the status file.
 
 use std::time::{Duration, Instant};
 

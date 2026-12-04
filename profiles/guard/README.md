@@ -3,7 +3,11 @@
 What Lumen Guard (`shell/crates/lumen-guard`) decides every lookup by, stage
 G2 of [docs/specs/privacy.md](../../docs/specs/privacy.md): a name resolves
 only when a rule allows it (decision 11). `tools/guard.sh push` copies the
-rule files to `/var/lib/lumen/guard/rules/` on the TV.
+rule files to `/var/lib/lumen/guard/rules/` on the TV, beside the binary and
+the boot hook's door; `lumen-guard supervise`, which the door starts, runs
+Guard with `--rules` there and puts it in the TV's path ("Lumen Guard" in
+the spec). A running Guard reads the rules it started with until it
+restarts.
 
 | File | What it holds | Each rule |
 |---|---|---|

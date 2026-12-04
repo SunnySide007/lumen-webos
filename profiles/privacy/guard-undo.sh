@@ -4,16 +4,22 @@
 #
 #   tools/tv.sh script profiles/privacy/guard-undo.sh
 #
-# In the hook's fail-open order: unmounts Guard's resolv.conf (every copy),
-# so lookups go through connman to the router again, then removes the nat
-# rules, then stops Guard: SIGTERM, so it writes its status, and SIGKILL
-# after 5 s. Prints connman's file afterwards. Guard's files and log stay in
-# /var/lib/lumen/guard. A reboot does the same unless the boot hook is
-# installed, which tools/guard.sh remove deletes before it runs this;
-# tools/uninstall-all.sh runs it too. Safe to run twice. busybox sh.
+# First it asks a running supervisor (`lumen-guard supervise`, by the pid in
+# its lock file) to fail open, with SIGTERM, and waits up to 30 s for it to
+# end. Then, in the fail-open order, it does the same itself, which finds
+# nothing left when the supervisor did its work, and undoes a Guard with no
+# supervisor (an old hook's, or one whose supervisor died): unmounts Guard's
+# resolv.conf (every copy), so lookups go through connman to the router
+# again, then removes the nat rules, then stops Guard: SIGTERM, so it writes
+# its status, and SIGKILL after 5 s. Prints connman's file afterwards.
+# Guard's files and log stay in /var/lib/lumen/guard. A reboot does the same
+# unless the boot hook is installed, which tools/guard.sh remove deletes
+# before it runs this; tools/uninstall-all.sh runs it too. Safe to run
+# twice. busybox sh.
 
 DIR=/var/lib/lumen/guard
 PIDFILE=$DIR/lumen-guard.pid
+SUPERVISOR=$DIR/supervisor.pid
 OURS=$DIR/resolv.conf
 RESOLV=/var/lib/misc/resolv.conf
 LISTEN=127.0.0.2:53
@@ -72,6 +78,33 @@ running() {
         grep -q "lumen-guard --listen $LISTEN" || return 1
     echo "$p"
 }
+
+# The supervisor's pid, if its file names a running supervisor. The file
+# outlives a reboot, so its pid may belong to anything by now.
+supervisor() {
+    p=$(cat "$SUPERVISOR" 2>/dev/null) || return 1
+    case $p in '' | *[!0-9]*) return 1 ;; esac
+    tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" |
+        grep -q "lumen-guard supervise" || return 1
+    echo "$p"
+}
+
+# Its fail-open takes a few seconds: Guard has 5 s to write its status.
+if pid=$(supervisor); then
+    kill -TERM "$pid"
+    i=0
+    while alive && [ "$i" -lt 30 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if alive; then
+        echo "guard undo: the supervisor (pid $pid) still runs after $i s; undoing without it"
+    else
+        echo "guard undo: the supervisor (pid $pid) failed open and ended"
+    fi
+else
+    echo "guard undo: no supervisor running"
+fi
 
 if unmount; then
     echo "guard undo: nothing mounted over $RESOLV"

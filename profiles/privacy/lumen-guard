@@ -1,314 +1,37 @@
 #!/bin/sh
-# Lumen Guard, stage G3 (docs/specs/privacy.md, "Lumen Guard"), as a Homebrew
+# Lumen Guard's door (docs/specs/privacy.md, "Lumen Guard"), as a Homebrew
 # Channel boot hook: /var/lib/webosbrew/init.d/lumen-guard (run-parts allows no
-# dot in the name). At each boot it starts lumen-guard, a DNS forwarder that
-# logs every lookup it gets to /var/lib/lumen/guard/lookups.log with its
-# rules' verdict, and blocks only while the owner's mode file says so
-# (tools/guard.sh block), forwarding over TLS only while the owner's TLS file
-# says so (tools/guard.sh tls). Once Guard answers, the hook points the TV's
-# resolver at it: a file naming 127.0.0.2, then
-# connman's 127.0.0.1, is bind mounted over connman's /var/lib/misc/resolv.conf,
-# which /etc/resolv.conf links to. Two nat rules also send Guard the lookups programs make to other
-# resolvers (hard-coded ones), leaving connman's forwards to the router alone.
+# dot in the name). It starts the supervisor, `lumen-guard supervise`
+# (shell/crates/lumen-guard/src/supervise), in the background and returns at
+# once. Until M7 this hook was the supervisor, in busybox sh; the Rust one
+# does the same, in the same order: it starts Guard, the DNS forwarder that
+# logs every lookup, as its child; once Guard answers it bind-mounts Guard's
+# resolv.conf over connman's and adds two nat rules; it checks every 5 s; and
+# it fails open (connman's resolv.conf back, the rules out, Guard stopped).
 # Nothing it does outlasts the next boot.
 #
-# docs/safety.md: it does nothing while the kill switch exists and returns at
-# once. Its start-up ends within about five minutes, with Guard in place or
-# nothing changed. Then it stays as Guard's watchdog: every 5 s it checks
-# that Guard lives, the kill switch is absent, the mount is still there and
-# resolv.conf still names Guard (rewriting its file if connman wrote over
-# it), and every 60 s it asks Guard for a name. Guard gone, the kill switch,
-# the mount gone, or three names in a row without an answer, and it fails
-# open: connman's resolv.conf back, the rules out, Guard stopped, in that
-# order.
-# Log: /var/lib/lumen/log/lumen-guard.log, and the run before in
-# lumen-guard.log.1 (log_to, below). With no safe log folder Guard starts all
-# the same, unlogged, and tools/guard.sh status says "no log". A by-hand run
-# while a Guard runs moves that Guard's log, which its watchdog goes on
-# writing, to lumen-guard.log.1. tools/guard.sh installs, checks and removes it;
+# docs/safety.md: the door does nothing while the kill switch exists, and the
+# supervisor checks it again, then every 5 s. The supervisor's start-up ends
+# within about five minutes, with Guard in place or nothing changed, and only
+# one supervisor runs at a time (an flock it holds). It logs to
+# /var/lib/lumen/log/lumen-guard.log, keeping the run before as
+# lumen-guard.log.1; with no safe log folder it runs unlogged and says why on
+# this door's stderr, which it gives up within its first moments.
+# tools/guard.sh installs, checks and removes the door;
 # profiles/privacy/guard-apply.sh runs it by hand from the copy tools/guard.sh
-# push leaves in /var/lib/lumen/guard; guard-undo.sh stops Guard now.
+# push leaves in /var/lib/lumen/guard; guard-undo.sh asks the supervisor to
+# fail open.
 
 KILL=/var/luna/preferences/lumen_disable
-LOGDIR=/var/lib/lumen/log
-LOG=$LOGDIR/lumen-guard.log
-ROOT_UID=0
-DIR=/var/lib/lumen/guard
-BIN=$DIR/lumen-guard
-PIDFILE=$DIR/lumen-guard.pid
-# Guard's resolv.conf, and connman's, which /etc/resolv.conf links to.
-OURS=$DIR/resolv.conf
-RESOLV=/var/lib/misc/resolv.conf
-LISTEN=127.0.0.2:53
-
-# Guard first, then connman's proxy. App jails copy resolv.conf at launch and
-# keep the copy, so after a fail-open an app launched under Guard still asks
-# 127.0.0.2; with nothing there glibc moves on to connman at once (measured
-# on the B9: privacy.md, P11).
-write_ours() {
-    printf '# Lumen Guard\nnameserver 127.0.0.2\nnameserver 127.0.0.1\n' >"$OURS"
-}
-# Guard marks the packets it sends upstream with this DSCP value, and the
-# rules leave those alone, so Guard's own lookups are not sent back to it.
-DSCP=7
-# On the allowlist, and asked of the router: Guard sends nothing back when
-# the router doesn't answer, so an answer proves both.
-CHECK=us.lgtvsdp.com
-# The watchdog's name, once a minute: under .invalid, so the router answers
-# NXDOMAIN (an answer all the same, as the start-up probe's own .invalid
-# name shows) and tools/guard.sh log can leave these lines out of the week's
-# summary instead of counting them with the store's.
-HEARTBEAT=heartbeat.lumen.invalid
+BIN=/var/lib/lumen/guard/lumen-guard
 
 [ -e "$KILL" ] && exit 0
-
-# The resolver connman forwards to: the newest Nameservers= line among its
-# saved services, else the address the owner wrote to $DIR/upstream.
-upstream() {
-    best=
-    for f in /var/lib/connman/*/settings; do
-        grep -q '^Nameservers=[0-9]' "$f" 2>/dev/null || continue
-        # shellcheck disable=SC3013 # busybox's test has -nt
-        if [ -z "$best" ] || [ "$f" -nt "$best" ]; then
-            best=$f
-        fi
-    done
-    if [ -n "$best" ]; then
-        sed -n 's/^Nameservers=\([0-9.]*\).*/\1/p' "$best" | head -n 1
-    elif [ -f "$DIR/upstream" ]; then
-        sed -n '1s/^[[:space:]]*\([0-9.]*\).*/\1/p' "$DIR/upstream"
-    fi
-}
-
-# rule -A udp|tcp UPSTREAM: lookups to any resolver but loopback and the
-# router go to Guard. connman's forwards to the router must pass: its
-# sockets are bound to wlan0, so it never takes a reply from loopback.
-# iptables takes one -d a rule, so loopback is left out by its interface.
-rule() {
-    iptables -t nat "$1" OUTPUT -p "$2" --dport 53 ! -o lo ! -d "$3" \
-        -m dscp ! --dscp "$DSCP" -j DNAT --to-destination "$LISTEN"
-}
-
-# The last rule to Guard by its number, for an iptables whose -S output
-# doesn't feed back into -D.
-remove_rule_by_number() {
-    num=$(iptables -t nat -L OUTPUT -n --line-numbers |
-        awk -v to="to:$LISTEN" 'index($0, to) { last = $1 } END { print last }')
-    [ -n "$num" ] && iptables -t nat -D OUTPUT "$num"
-}
-
-# Every rule that sends lookups to Guard, deleted by the spec iptables prints
-# for it, so it needs no upstream.
-remove_rules() {
-    n=0
-    while :; do
-        spec=$(iptables -t nat -S OUTPUT |
-            sed -n "s/^-A \(OUTPUT .* --to-destination $LISTEN\)\$/\1/p" | head -n 1)
-        [ -n "$spec" ] || return 0
-        [ "$n" -lt 10 ] || return 1
-        # shellcheck disable=SC2086 # the spec's words; none has a space
-        iptables -t nat -D $spec 2>/dev/null || remove_rule_by_number || return 1
-        n=$((n + 1))
-    done
-}
-
-# Guard's file shows at connman's path, or a mount over it is listed.
-mounted() {
-    # shellcheck disable=SC3013 # busybox's test has -ef
-    [ "$RESOLV" -ef "$OURS" ] || grep -q " $RESOLV " /proc/mounts 2>/dev/null
-}
-
-# Every copy of the mount, until connman's file shows again.
-unmount() {
-    n=0
-    while mounted; do
-        [ "$n" -lt 10 ] || return 1
-        umount "$RESOLV" || sleep 1
-        n=$((n + 1))
-    done
-}
-
-# Whether $pid runs; a zombie still answers kill -0.
-alive() {
-    kill -0 "$pid" 2>/dev/null &&
-        ! grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null
-}
-
-# Guard's pid, if the pid file names a running Guard. The file outlives a
-# reboot, so its pid may belong to anything by now, this hook's shell too.
-running() {
-    p=$(cat "$PIDFILE" 2>/dev/null) || return 1
-    case $p in '' | *[!0-9]*) return 1 ;; esac
-    tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" |
-        grep -q "lumen-guard --listen $LISTEN" || return 1
-    echo "$p"
-}
-
-# folder_ok FOLDER...: each is a real folder, not a link, owned by root and
-# writable by no one else.
-folder_ok() {
-    for d in "$@"; do
-        if [ -L "$d" ] || [ ! -d "$d" ]; then
-            echo "$d is not a real folder"
-            return 1
-        fi
-        # ls -ln is POSIX, and stat is not: its mode and owner, split into words.
-        # shellcheck disable=SC2046,SC2012
-        set -- $(ls -ldn "$d")
-        case $1 in
-            d????[!w]??[!w]*) ;;
-            *)
-                echo "$d is writable by others ($1)"
-                return 1
-                ;;
-        esac
-        if [ "$3" != "$ROOT_UID" ]; then
-            echo "$d is owned by uid $3, not root"
-            return 1
-        fi
-    done
-}
-
-# log_to: starts this run's log and prints where its output goes. Root writes
-# nothing into /tmp, which every app's jail shares: a link put there before a
-# boot hook runs would send root's writes wherever it points. So the log is
-# $LOG, in a folder made with umask 077 and used only once it and
-# /var/lib/lumen pass folder_ok. The last run's log moves to $LOG.1 first,
-# which keeps one earlier boot, and the new one is made before the hook goes
-# into the background. A folder that fails gets no log: the hook does its
-# work all the same, with its output to /dev/null, and says why on stderr.
-log_to() {
-    mkdir -p "${LOGDIR%/*}"
-    if folder_ok "${LOGDIR%/*}" >&2 && (umask 077 && mkdir -p "$LOGDIR") &&
-        folder_ok "$LOGDIR" >&2 && { [ ! -e "$LOG" ] || mv -f "$LOG" "$LOG.1"; } &&
-        : >"$LOG"; then
-        echo "$LOG"
-    else
-        echo "no log: this run's output goes to /dev/null" >&2
-        echo /dev/null
-    fi
-}
-
-OUT=$(log_to)
-(
-    # No hangup when the SSH session that ran guard-apply.sh closes.
-    trap '' HUP
-    say() {
-        echo "$(date -u) lumen-guard: $*"
-    }
-    say "start"
-    if p=$(running); then
-        say "Guard already runs (pid $p); nothing done"
-        exit 0
-    fi
-    if [ ! -x "$BIN" ]; then
-        say "no $BIN; nothing done"
-        exit 0
-    fi
-    up=$(upstream)
-    case $up in
-        '' | *[!0-9.]* | 127.* | 0.*)
-            say "no upstream resolver ('$up'); Guard not started, nothing changed (fail open)"
-            exit 0
-            ;;
-    esac
-
-    # The owner's files (tools/guard.sh block, owner, learn, tls): Guard
-    # reads each within a second of a change and only if it is root's alone.
-    # With no mode file it only logs; with no TLS file it forwards to the
-    # router in clear (G3: with `tls` in it, to Quad9 over TLS, the router
-    # then only the fallback while the clock is wrong or Quad9 is down).
-    "$BIN" --listen "$LISTEN" --upstream "$up:53" --rules "$DIR/rules" \
-        --log "$DIR" --status "$DIR/status" --dscp "$DSCP" \
-        --mode-file "$DIR/mode" --owner "$DIR/owner.txt" --learn "$DIR/learn" \
-        --tls-file "$DIR/tls" &
-    pid=$!
-    echo "$pid" >"$PIDFILE"
-    say "Guard started (pid $pid), upstream $up:53"
-
-    # Back to connman, in this order: its resolv.conf, the rules, then Guard
-    # (SIGTERM, so it writes its status; SIGKILL after 5 s).
-    fail_open() {
-        # A Guard this run didn't start has taken over (guard-undo.sh, then
-        # guard-apply.sh, while this watchdog slept): the mount, the rules
-        # and the pid file are its own now. On the B9 on 2026-11-10 an old
-        # watchdog removed the new Guard's pid file a second after its start.
-        if ! alive && other=$(running) && [ "$other" != "$pid" ]; then
-            say "$1; another Guard (pid $other) runs now, so nothing is undone"
-            exit 0
-        fi
-        state="resolv.conf is connman's, no nat rules"
-        unmount || state="FAILED to unmount $RESOLV"
-        remove_rules || state="$state; FAILED to remove a nat rule"
-        if alive; then
-            kill "$pid" 2>/dev/null
-            i=0
-            while alive && [ "$i" -lt 5 ]; do
-                sleep 1
-                i=$((i + 1))
-            done
-            alive && kill -KILL "$pid" 2>/dev/null
-        fi
-        wait "$pid"
-        # Only this run's own pid file: a newer Guard may have written its.
-        [ "$(cat "$PIDFILE" 2>/dev/null)" != "$pid" ] || rm -f "$PIDFILE"
-        say "$1; $state, Guard stopped (fail open)"
-        exit 0
-    }
-
-    # The network comes up during the boot: about five minutes for Guard,
-    # and the router behind it, to answer.
-    tries=0
-    until "$BIN" --probe "$LISTEN" 2>/dev/null; do
-        tries=$((tries + 1))
-        alive || fail_open "Guard exited"
-        [ "$tries" -lt 40 ] || fail_open "Guard did not answer"
-        [ ! -e "$KILL" ] || fail_open "the kill switch appeared"
-        sleep 5
-    done
-
-    write_ours || fail_open "FAILED to write $OURS"
-    unmount || fail_open "FAILED to unmount an earlier mount over $RESOLV"
-    mount --bind "$OURS" "$RESOLV" || fail_open "FAILED to mount $OURS over $RESOLV"
-    grep -qx 'nameserver 127.0.0.2' /etc/resolv.conf ||
-        fail_open "/etc/resolv.conf does not name 127.0.0.2 after the mount"
-    # Read-only, so connman's in-place rewrite of its file (open, truncate,
-    # write) fails instead of landing in Guard's file. Best effort: the
-    # watchdog below also puts the file right if it changes.
-    if mount -o remount,bind,ro "$OURS" "$RESOLV" 2>/dev/null; then
-        say "the mount over $RESOLV is read-only"
-    else
-        say "note: could not make the mount over $RESOLV read-only"
-    fi
-    "$BIN" --probe "$LISTEN" --name "$CHECK" 2>/dev/null ||
-        fail_open "no answer for $CHECK through Guard"
-    remove_rules
-    if ! { rule -A udp "$up" && rule -A tcp "$up"; }; then
-        fail_open "FAILED to add the nat rules"
-    fi
-    say "Guard answers and resolv.conf names it: the TV's DNS goes through Guard"
-
-    misses=0
-    tick=0
-    while alive; do
-        [ ! -e "$KILL" ] || fail_open "the kill switch appeared"
-        sleep 5
-        mounted || fail_open "the mount over $RESOLV is gone"
-        if ! grep -qx 'nameserver 127.0.0.2' /etc/resolv.conf 2>/dev/null; then
-            write_ours || fail_open "FAILED to restore $OURS"
-            say "resolv.conf no longer named Guard (connman wrote it?); Guard's file restored"
-        fi
-        tick=$((tick + 1))
-        [ "$tick" -ge 12 ] || continue
-        tick=0
-        alive || break
-        if "$BIN" --probe "$LISTEN" --name "$HEARTBEAT" 2>/dev/null; then
-            misses=0
-        else
-            misses=$((misses + 1))
-            say "heartbeat: no answer for $HEARTBEAT ($misses of 3)"
-            [ "$misses" -lt 3 ] || fail_open "three heartbeats in a row got no answer"
-        fi
-    done
-    fail_open "Guard exited"
-) </dev/null >>"$OUT" 2>&1 &
+if [ ! -x "$BIN" ]; then
+    echo "lumen-guard: no $BIN; nothing done" >&2
+    exit 0
+fi
+# No hangup when the SSH session that ran guard-apply.sh closes: the
+# supervisor, and Guard after it, keep the signal ignored.
+trap '' HUP
+"$BIN" supervise </dev/null >/dev/null &
+exit 0
