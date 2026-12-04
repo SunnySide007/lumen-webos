@@ -532,23 +532,30 @@ went to the builder session the same day. There is no boot hook.
   * **`web start`** runs `profiles/remote/web-start.sh`, a door (decision
     14): it checks the kill switch in sh, then runs `lumen-remote start`
     (`src/manage`, M9; busybox sh until then). That checks the kill switch
-    again, that every file `web install` copies is there, `web.conf`'s
-    lines (the old sed patterns, then the server's own flag checks, port
-    8443), that uid and gid 61101 are nobody's and run nothing, and that
-    nothing listens on 8443 (`/proc/net/tcp` and `tcp6`). Then it adds
-    `INPUT -p tcp --dport 8443 ! -s NET -j REJECT`, unless that very rule
-    is there (another rule on 8443, such as an ACCEPT, doesn't count), and
-    starts the server with the same command line, in a session of its own,
-    its output in `lumen-remote.out`. If it doesn't say it listens within
-    10 s, it is stopped and the rule comes out again, if this start added
-    it. iptables runs only if it and its folders are root's alone, with a
-    clean environment and 5 s at most.
+    again, that every file `web install` copies is there, that the remote
+    folder and each above it are real folders, root's, that no one else
+    may write, `web.conf`'s lines (the old sed patterns, then the server's
+    own flag checks, port 8443), that uid and gid 61101 are nobody's and
+    run nothing, and that nothing listens on 8443 (`/proc/net/tcp` and
+    `tcp6`). Then it adds `INPUT -p tcp --dport 8443 ! -s NET -j REJECT`,
+    unless that very rule is there, as iptables lists it (another rule on
+    8443, such as an ACCEPT, doesn't count), and starts the server with
+    the same command line, in a session of its own, its output in
+    `lumen-remote.out`; the server closes any other descriptor it
+    inherited. If it doesn't say it listens within 10 s, it is stopped
+    and the rule comes out again, if this start added it, but never while
+    the server still runs: then the rule stays, and `web stop` takes it
+    out. iptables runs only if it and its folders are root's alone, with
+    a clean environment and 5 s at most.
   * **`web stop`** runs `profiles/remote/web-stop.sh`, which asks
-    `lumen-remote stop` first, at most 20 s, then does the same itself in
-    sh, so it works with a broken or missing binary, by hand from Homebrew
-    Channel's failsafe telnet too. Both stop every server (SIGTERM, SIGKILL
-    after 5 s) and take out every REJECT on 8443, leaving any other rule
-    on the port. `remove` does both before it deletes the folder, paired
+    `lumen-remote stop` first, then SIGKILL at 20 s (busybox's `timeout -s
+    KILL -t 20` on the B9, `timeout -s KILL 20` elsewhere; with no
+    `timeout` it isn't asked), then does the same itself in sh, so it works
+    with a broken, hung or missing binary, by hand from Homebrew Channel's
+    failsafe telnet too. Both stop every server (SIGTERM, SIGKILL after
+    5 s) and take out every REJECT on 8443, leaving any other rule on the
+    port; a list of the rules it can't read is a failure, not an
+    all-clear. `remove` does both before it deletes the folder, paired
     devices included. Nothing lasts past a reboot.
 * **The front-end:**
   * **On the PC app,** the Pairing screen opens a window: six code cells,
@@ -560,16 +567,22 @@ went to the builder session the same day. There is no boot hook.
   * **The mock** (`remote/mock-ctl`) pairs a phone from its console
     (`phone NAME`).
 * **Tests:**
-  * **lumen-remote:** 58 unit tests, and 7 end-to-end tests that run it as
-    root in the container and check the drop through `/proc`. `start` and
-    `stop` run against a fake TV: each refusal, `web.conf`, the rule,
-    a failed start, `stop`'s order and the server's command line. A
-    server is found by its command line, as the scripts find it, and only
-    as root or uid 61101, so a program that names itself lumen-remote is
-    neither taken for one nor signalled.
+  * **lumen-remote:** 63 unit tests, and 8 end-to-end tests that run it as
+    root in the container, check the drop through `/proc`, and that it
+    keeps no descriptor it inherited. `start` and `stop` run against a
+    fake TV: each refusal, `web.conf`, the rule, a failed start, `stop`'s
+    order and the server's command line. A server is found by its command
+    line, as the scripts find it, and only as root or uid 61101, so a
+    program that names itself lumen-remote is neither taken for one nor
+    signalled. The real TV side is tested for what it can do in the
+    container: the server's session and environment, finding it again in
+    `/proc`, the folder checks, and SIGCHLD put back when a parent ignored
+    it.
   * **lumen-ctl:** the store, roles and links.
   * **bats:** `remote-web.bats` (the door, and `web-stop.sh` with a
-    working, a missing and a failing binary) and `remote-ca.bats`.
+    working, a missing, a failing and a hung binary, under both
+    `timeout` forms and none, and with a rule list it can't read) and
+    `remote-ca.bats`.
   * **`npm run e2e:phone`** (Playwright, 5 tests) runs `lumen-remote` and
     the fake `lumen-ctl` in the build container (`e2e/phone-tv.sh`), with
     the PC's side as a second `lumen-ctl --link ssh` over `docker exec`. It
