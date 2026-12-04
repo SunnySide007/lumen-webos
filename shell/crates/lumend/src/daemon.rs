@@ -514,12 +514,28 @@ impl Daemon {
     }
 
     /// The `ports` part's rules out of `INPUT`: the kill switch's, and the
-    /// daemon's exit's.
-    fn ports_out(&mut self) {
-        if let Some(ports) = &mut self.ports {
-            for line in ports.remove(&self.root, self.runner.as_ref()) {
-                say!("{line}");
+    /// daemon's exit's. Whether every one came out.
+    fn ports_out(&mut self) -> bool {
+        let Some(ports) = &mut self.ports else {
+            return true;
+        };
+        for line in ports.remove(&self.root, self.runner.as_ref()) {
+            say!("{line}");
+        }
+        ports.holds_none()
+    }
+
+    /// The line the daemon stops with, after [`Daemon::ports_out`] said
+    /// `out`.
+    fn stop_line(&self, signal: &str, out: bool) -> String {
+        match (self.ports.is_some(), out) {
+            (false, _) => format!("stopping on {signal}; nothing undone"),
+            (true, true) => {
+                format!("stopping on {signal}; the ports' rules taken out, nothing else undone")
             }
+            (true, false) => format!(
+                "stopping on {signal}; FAILED to take out every ports rule (above; `lumend undo ports` or a reboot takes them out), nothing else undone"
+            ),
         }
     }
 
@@ -1296,6 +1312,8 @@ impl Daemon {
             }
         }
         self.ports_out();
+        // `lumend status` reads this after: no stale "in place".
+        self.write_status();
         if self.link.is_some() {
             match link::remove(&self.root) {
                 Ok(lines) => lines.iter().for_each(|l| say!("{l}")),
@@ -1339,14 +1357,8 @@ impl Daemon {
                     }
                 }
                 Some(Event::Stop(signal)) => {
-                    if self.ports.is_some() {
-                        self.ports_out();
-                        say!(
-                            "stopping on {signal}; the ports' rules taken out, nothing else undone"
-                        );
-                    } else {
-                        say!("stopping on {signal}; nothing undone");
-                    }
+                    let out = self.ports_out();
+                    say!("{}", self.stop_line(signal, out));
                     self.write_status();
                     crate::log::close();
                     std::process::exit(0);
@@ -2509,12 +2521,31 @@ mod tests {
         );
         assert!(tv.timer(&Timer::PortsRound).is_some());
         // The kill switch's and the exit's undo: lumend's rules out, the
-        // others' kept.
-        tv.d.ports_out();
+        // others' kept, and the exit's line says so.
+        assert!(tv.d.ports_out());
         assert!(ipt.ours().is_empty());
         assert_eq!(ipt.specs(), [S1_SPEC, R4_SPEC]);
         tv.d.write_status();
         assert!(status().contains("\nports gateway: taken out\n"));
+        assert_eq!(
+            tv.d.stop_line("SIGTERM", true),
+            "stopping on SIGTERM; the ports' rules taken out, nothing else undone"
+        );
+        // A rule that won't come out: the exit's line says that instead.
+        tv.fire(Timer::PortsRound);
+        assert_eq!(ipt.ours(), gateway);
+        *ipt.busy.lock().unwrap() = 100;
+        assert!(!tv.d.ports_out());
+        assert_eq!(
+            tv.d.stop_line("SIGTERM", false),
+            "stopping on SIGTERM; FAILED to take out every ports rule (above; `lumend undo ports` or a reboot takes them out), nothing else undone"
+        );
+        tv.d.write_status();
+        assert!(
+            status().contains("\nports gateway: FAILED to take out tcp 3000, 3001 ("),
+            "{}",
+            status()
+        );
     }
 
     #[test]
