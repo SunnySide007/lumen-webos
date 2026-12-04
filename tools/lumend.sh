@@ -13,15 +13,22 @@
 #                                 role-install.sh); `role remove` takes it away
 #   tools/lumend.sh groups        which permission groups hold each method
 #                                 lumend calls (read only)
-#   tools/lumend.sh check         what lumend would use (read only)
+#   tools/lumend.sh check         what lumend would use (read only), with
+#                                 who listens on each of the ports part's
+#                                 ports and whether its rule is in
 #   tools/lumend.sh conf          lumend.conf, as on the TV
 #   tools/lumend.sh conf on|off PART...
 #                                 switch parts on or off in lumend.conf: s1
 #                                 senders lg-home icons modes shell screen-off
-#                                 link, and sender:acr2
-#   tools/lumend.sh try PART [SENDER...]   (or try shell preload: fact 10)
-#                                 one part once, by hand; lumend must not run
-#   tools/lumend.sh undo PART     a part's undo (`undo all`: every part's)
+#                                 link, sender:acr2, and the ports part's
+#                                 groups, each its own switch: ports:gateway
+#                                 ports:airplay ports:homekit ports:dlna
+#   tools/lumend.sh try PART [NAME...]   (or try shell preload: fact 10)
+#                                 one part once, by hand; lumend must not run:
+#                                 try senders acr2, try ports:gateway (or
+#                                 try ports gateway homekit)
+#   tools/lumend.sh undo PART     a part's undo (`undo all`: every part's;
+#                                 `undo ports`: every rule of the ports part)
 #   tools/lumend.sh start|stop    the daemon, by hand
 #   tools/lumend.sh status        whether it runs, and its status file
 #   tools/lumend.sh log           its log, the latest run and the one before
@@ -44,6 +51,8 @@ BIN=$DIR/lumend
 FILES="lumend lumen-standin door"
 PARTS="s1 senders lg-home icons modes shell screen-off link"
 SENDERS="acr2"
+# ports.rs's GROUPS: the ports part has no switch of its own, only these.
+PORTS="gateway airplay homekit dlna"
 # Uploads land where only root can write: the app jails share /tmp.
 STAGE_ROOT=/var/lib/lumen/stage
 STAGE=$STAGE_ROOT/lumend
@@ -71,6 +80,10 @@ one_of() {
 
 part_ok() {
     one_of "$1" "$PARTS" || die "no part named $1 (parts: $PARTS)"
+}
+
+ports_ok() {
+    one_of "$1" "$PORTS" || die "no ports group named $1 (groups: $PORTS)"
 }
 
 make_stage() {
@@ -152,14 +165,16 @@ cmd_conf() {
     for w in "$@"; do
         case $w in
             sender:*) one_of "${w#sender:}" "$SENDERS" || die "no sender named ${w#sender:} (senders: $SENDERS)" ;;
+            ports:*) ports_ok "${w#ports:}" ;;
             *) part_ok "$w" ;;
         esac
     done
     now=$("$TV" run "cat $DIR/lumend.conf 2>/dev/null; true" </dev/null)
     text="# lumend's switches, written by tools/lumend.sh conf."
-    for p in $PARTS $(for s in $SENDERS; do echo "sender:$s"; done); do
+    for p in $PARTS $(for s in $SENDERS; do echo "sender:$s"; done) $(for g in $PORTS; do echo "ports:$g"; done); do
         case $p in
             sender:*) line="sender ${p#sender:}" ;;
+            ports:*) line="ports ${p#ports:}" ;;
             *) line=$p ;;
         esac
         state=off
@@ -212,21 +227,48 @@ case ${1:-} in
     groups | check | status | start | stop) lumend_cmd "$1" ;;
     conf) shift; cmd_conf "$@" ;;
     try)
-        [ $# -ge 2 ] || die "try PART [SENDER...]"
-        part_ok "$2"
-        if [ "$2 ${3:-}" = "shell preload" ]; then
-            [ $# -eq 3 ] || die "try shell [preload]"
-        else
-            for s in $(shift 2; echo "$@"); do
-                one_of "$s" "$SENDERS" || die "no sender named $s (senders: $SENDERS)"
-            done
-        fi
+        [ $# -ge 2 ] || die "try PART [NAME...]"
         shift
+        case $1 in
+            ports:*)
+                # try ports:gateway [ports:airplay...] is lumend's
+                # try ports gateway [airplay...].
+                groups=
+                for w in "$@"; do
+                    case $w in
+                        ports:*) ports_ok "${w#ports:}" ;;
+                        *) die "try ports:GROUP... names groups only" ;;
+                    esac
+                    groups="$groups ${w#ports:}"
+                done
+                # Unquoted on purpose: checked group names, one word each.
+                # shellcheck disable=SC2086
+                set -- ports $groups
+                ;;
+            ports)
+                [ $# -ge 2 ] || die "try ports GROUP... (groups: $PORTS)"
+                shift
+                for g in "$@"; do
+                    ports_ok "$g"
+                done
+                set -- ports "$@"
+                ;;
+            *)
+                part_ok "$1"
+                if [ "$1 ${2:-}" = "shell preload" ]; then
+                    [ $# -eq 2 ] || die "try shell [preload]"
+                else
+                    for s in $(shift; echo "$@"); do
+                        one_of "$s" "$SENDERS" || die "no sender named $s (senders: $SENDERS)"
+                    done
+                fi
+                ;;
+        esac
         lumend_cmd try "$@"
         ;;
     undo)
         [ $# -eq 2 ] || die "undo PART"
-        [ "$2" = all ] || part_ok "$2"
+        [ "$2" = all ] || [ "$2" = ports ] || part_ok "$2"
         lumend_cmd undo "$2"
         ;;
     log) cmd_log ;;

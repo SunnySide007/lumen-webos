@@ -20,24 +20,27 @@ use lumend::paths::{APP_ID, BIN, BUS_NAME_TRY, DIR, KILL_DIR, KILL_NAME, Root, S
 use lumend::run::Spawn;
 use lumend::senders::{self, SENDERS, Tv};
 use lumend::sys::luna::Luna;
-use lumend::{groups, icons, link, modes, s1, say};
+use lumend::{groups, icons, link, modes, ports, s1, say};
 use lumend_proto::{Icons, Part};
 
 const USAGE: &str = "\
 usage: lumend COMMAND
   start           start the daemon and return once it is ready (the boot door's)
   run [--stdout]  the daemon itself, in the foreground
-  stop            stop the daemon (SIGTERM; it undoes nothing)
+  stop            stop the daemon (SIGTERM; it undoes nothing but the ports'
+                  rules, which no round would keep up to date)
   status          the daemon's status
   check           what lumend would use, read only
   groups          the permission groups that hold each method lumend calls
   icons           LG's icons copied into Lumen's folder now, beside the
                   daemon or without it (after an install; icons must be on)
-  try PART [SENDER...]   one part once, by hand (the daemon must not run);
-                  `try shell preload` launches with SAM's preload instead
+  try PART [NAME...]   one part once, by hand (the daemon must not run):
+                  `try senders acr2`, `try ports gateway`; `try shell
+                  preload` launches with SAM's preload instead
   undo PART       a part's undo; `undo all` undoes every part
   version
-PART is one of: s1 senders lg-home icons modes shell screen-off link";
+PART is one of: s1 senders lg-home icons modes shell screen-off link ports
+The ports part's groups, each its own switch: gateway airplay homekit dlna";
 
 /// How long `start` waits for the daemon's `ready`.
 const READY_WAIT: Duration = Duration::from_secs(10);
@@ -70,6 +73,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         ["icons"] => root_only().and_then(|()| icons_now()),
+        ["try", "ports", groups @ ..] => root_only().and_then(|()| try_ports(groups)),
         ["try", part, senders @ ..] => root_only().and_then(|()| try_part(part, senders)),
         ["undo", part] => root_only().and_then(|()| undo_part(part)),
         ["link-probe", jail, uid, gid] => root_only().and_then(|()| link_probe(jail, uid, gid)),
@@ -188,7 +192,8 @@ fn run(stdout: bool) -> Result<(), String> {
 }
 
 /// `stop`: SIGTERM to the daemon, SIGKILL if it is still there after five
-/// seconds. lumend's RAM changes stay; `undo` takes them away.
+/// seconds. lumend's RAM changes stay, but the ports' rules, which its exit
+/// takes out; `undo` takes them away. A SIGKILL leaves those too.
 fn stop() -> Result<(), String> {
     let root = Root::tv();
     let Some(pid) = daemon::running(&root)? else {
@@ -285,6 +290,9 @@ fn check() -> Result<(), String> {
             s.name,
             if held { "held down" } else { "LG's program" }
         );
+    }
+    for line in ports::look(&root, &Spawn) {
+        println!("{}", lumend::log::clean(&line));
     }
     match bus() {
         Ok(bus) => {
@@ -479,13 +487,35 @@ fn try_part(name: &str, names: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `try ports GROUP...`: the groups' rules added once, as the daemon's
+/// first round adds them, and left until the next boot or `undo ports`.
+fn try_ports(names: &[&str]) -> Result<(), String> {
+    let root = Root::tv();
+    if names.is_empty() {
+        return Err(format!("name the groups: {}", ports::names()));
+    }
+    let mut on = std::collections::BTreeSet::new();
+    for name in names {
+        let group = ports::group(name)
+            .ok_or_else(|| format!("no ports group named {}", lumend::log::clean(name)))?;
+        on.insert(group.name);
+    }
+    let _lock = trial_lock(&root)?;
+    lumend::log::to_stdout();
+    let mut held = ports::Ports::new(&root, &on);
+    held.round(&root, &Spawn).iter().for_each(|l| say!("{l}"));
+    held.status().iter().for_each(|l| say!("{l}"));
+    say!("ports: what is in place stays until the next boot or `lumend undo ports`");
+    Ok(())
+}
+
 /// `undo PART`: what the part changed, taken away.
 fn undo_part(name: &str) -> Result<(), String> {
     let root = Root::tv();
-    let parts: Vec<Part> = if name == "all" {
-        Part::ALL.to_vec()
-    } else {
-        vec![part(name)?]
+    let (parts, with_ports): (Vec<Part>, bool) = match name {
+        "all" => (Part::ALL.to_vec(), true),
+        "ports" => (Vec::new(), true),
+        _ => (vec![part(name)?], false),
     };
     // Undo runs with the kill switch set, too: it is how the switch's
     // effects are finished off by hand.
@@ -515,6 +545,9 @@ fn undo_part(name: &str) -> Result<(), String> {
             Part::Shell => say!("shell: nothing to undo; close Lumen as any app"),
             Part::ScreenOff => say!("screen-off: nothing to undo"),
         }
+    }
+    if with_ports {
+        ports::undo(&root, &Spawn).iter().for_each(|l| say!("{l}"));
     }
     Ok(())
 }

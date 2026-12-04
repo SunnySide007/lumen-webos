@@ -21,10 +21,12 @@
 //! that lumend did not make (`icons recent`), so it lists again.
 //!
 //! The kill switch (`/var/luna/preferences/lumen_disable`) is watched: when
-//! it appears lumend takes its stand-ins away and its socket out of the jail,
-//! and exits within a second. What S1 stopped stays stopped until the
-//! reboot, which then starts the TV without Lumen (docs/safety.md, rule 5).
-//! A plain SIGTERM ends lumend and changes nothing.
+//! it appears lumend takes its stand-ins away, the `ports` part's rules out
+//! of `INPUT` and its socket out of the jail, and exits within a second.
+//! What S1 stopped stays stopped until the reboot, which then starts the TV
+//! without Lumen (docs/safety.md, rule 5). A plain SIGTERM ends lumend with
+//! the `ports` part's rules taken out, since no round would keep them up to
+//! date, and changes nothing else.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -50,6 +52,7 @@ use crate::link::{self, Conn, JailSocket, LinkEvent};
 use crate::paths::{
     APP_ID, BUS_NAME, DIR, KILL_DIR, KILL_NAME, LG_HOME, LOCK_NAME, Root, STATUS_NAME,
 };
+use crate::ports::Ports;
 use crate::run::{Runner, Spawn};
 use crate::senders::{self, SENDERS, System, Tv};
 use crate::sys::inotify::{self, Inotify};
@@ -111,6 +114,7 @@ impl From<LinkEvent> for Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Timer {
     S1Round,
+    PortsRound,
     LgLook,
     LgVerify(Option<String>),
     LgFallback(u32),
@@ -235,6 +239,8 @@ pub struct Daemon {
     privacy_last: Option<(Instant, Privacy)>,
     screen_last: Option<Instant>,
     remounts: u32,
+    /// The `ports` part, while a group is switched on.
+    ports: Option<Ports>,
     last: BTreeMap<&'static str, String>,
     _lock: File,
 }
@@ -361,6 +367,7 @@ impl Daemon {
             privacy_last: None,
             screen_last: None,
             remounts: 0,
+            ports: None,
             last: BTreeMap::new(),
             _lock: lock,
         }
@@ -412,6 +419,9 @@ impl Daemon {
             self.started.elapsed().as_secs()
         );
         text.push_str(&format!("status {}\n", self.parts.words()));
+        for line in self.ports.iter().flat_map(Ports::status) {
+            text.push_str(&format!("{}\n", crate::log::clean(&line)));
+        }
         for (key, line) in &self.last {
             text.push_str(&format!("last {key} {}\n", crate::log::clean(line)));
         }
@@ -441,6 +451,10 @@ impl Daemon {
                 Err(e) => self.note("s1", format!("s1: {e}")),
             }
             self.at(Instant::now(), Timer::S1Round);
+        }
+        if !self.conf.ports.is_empty() {
+            self.ports = Some(Ports::new(&self.root, &self.conf.ports));
+            self.ports_round();
         }
         if self.on(Part::Senders) {
             if self.conf.senders.is_empty() {
@@ -477,6 +491,36 @@ impl Daemon {
             self.at(Instant::now(), Timer::BusRetry);
         }
         self.write_status();
+    }
+
+    /// The `ports` part's round, and the next one, on S1's pace, while a
+    /// group is held.
+    fn ports_round(&mut self) {
+        let Some(mut ports) = self.ports.take() else {
+            return;
+        };
+        let lines = ports.round(&self.root, self.runner.as_ref());
+        let live = ports.live();
+        self.ports = Some(ports);
+        for line in lines {
+            self.note("ports", line);
+        }
+        if live {
+            self.at(
+                Instant::now() + s1::next_round(self.started.elapsed()),
+                Timer::PortsRound,
+            );
+        }
+    }
+
+    /// The `ports` part's rules out of `INPUT`: the kill switch's, and the
+    /// daemon's exit's.
+    fn ports_out(&mut self) {
+        if let Some(ports) = &mut self.ports {
+            for line in ports.remove(&self.root, self.runner.as_ref()) {
+                say!("{line}");
+            }
+        }
     }
 
     fn needs_bus(&self) -> bool {
@@ -1141,6 +1185,7 @@ impl Daemon {
                 }
                 self.at(now + s1::next_round(self.started.elapsed()), Timer::S1Round);
             }
+            Timer::PortsRound => self.ports_round(),
             Timer::LgLook | Timer::LgFallback(_) => {
                 let Some(bus) = self.bus.clone() else {
                     return;
@@ -1235,7 +1280,7 @@ impl Daemon {
         self.at(when, Timer::ModesWalk);
     }
 
-    /// The kill switch: stand-ins and socket away, then out.
+    /// The kill switch: stand-ins, port rules and socket away, then out.
     fn kill_switch(&mut self) -> ! {
         say!(
             "kill switch: {KILL_DIR}/{KILL_NAME} exists; taking lumend's RAM changes away and stopping"
@@ -1250,6 +1295,7 @@ impl Daemon {
                 }
             }
         }
+        self.ports_out();
         if self.link.is_some() {
             match link::remove(&self.root) {
                 Ok(lines) => lines.iter().for_each(|l| say!("{l}")),
@@ -1293,7 +1339,14 @@ impl Daemon {
                     }
                 }
                 Some(Event::Stop(signal)) => {
-                    say!("stopping on {signal}; nothing undone");
+                    if self.ports.is_some() {
+                        self.ports_out();
+                        say!(
+                            "stopping on {signal}; the ports' rules taken out, nothing else undone"
+                        );
+                    } else {
+                        say!("stopping on {signal}; nothing undone");
+                    }
                     self.write_status();
                     crate::log::close();
                     std::process::exit(0);
@@ -2416,5 +2469,62 @@ mod tests {
             ),
             "{text}"
         );
+        assert!(!text.contains("\nports "), "{text}");
+    }
+
+    #[test]
+    fn the_ports_part_holds_its_groups_puts_rules_back_and_takes_them_out() {
+        use crate::ports::Rule;
+        use crate::ports::fake::{FakeIptables, R4_SPEC, S1_SPEC};
+        use std::collections::BTreeSet;
+        let mut tv = Tv::new(&[]);
+        let range = tv.base.join("proc/sys/net/ipv4");
+        std::fs::create_dir_all(&range).unwrap();
+        std::fs::write(range.join("ip_local_port_range"), "32768\t60999\n").unwrap();
+        let ipt = Arc::new(FakeIptables::default());
+        ipt.seed_others();
+        tv.d.runner = Arc::clone(&ipt) as Arc<dyn Runner>;
+        tv.d.conf.ports.insert("gateway");
+        tv.d.start();
+        let gateway: BTreeSet<Rule> = [3000, 3001].map(|port| Rule { port, syn: false }).into();
+        assert_eq!(ipt.ours(), gateway);
+        assert!(tv.timer(&Timer::PortsRound).is_some());
+        let status_file = tv.d.root.path(DIR).join(STATUS_NAME);
+        let status = || std::fs::read_to_string(&status_file).unwrap();
+        let text = status();
+        assert!(
+            text.contains("\nports gateway: in place: tcp 3000, 3001\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nstatus s1=off senders=off lg-home=off icons=off modes=off shell=off screen-off=off link=off\n"));
+        // LG's own iptables changes empty the chain: the next round puts the
+        // rules back, and says so.
+        ipt.flush();
+        ipt.seed_others();
+        tv.fire(Timer::PortsRound);
+        assert_eq!(ipt.ours(), gateway);
+        assert_eq!(
+            tv.d.last["ports"],
+            "ports gateway: tcp 3001: the rule was gone; put back"
+        );
+        assert!(tv.timer(&Timer::PortsRound).is_some());
+        // The kill switch's and the exit's undo: lumend's rules out, the
+        // others' kept.
+        tv.d.ports_out();
+        assert!(ipt.ours().is_empty());
+        assert_eq!(ipt.specs(), [S1_SPEC, R4_SPEC]);
+        tv.d.write_status();
+        assert!(status().contains("\nports gateway: taken out\n"));
+    }
+
+    #[test]
+    fn no_ports_part_without_a_group_switched_on() {
+        let mut tv = Tv::new(&[]);
+        tv.d.start();
+        assert!(tv.d.ports.is_none());
+        assert!(tv.timer(&Timer::PortsRound).is_none());
+        assert!(tv.runner.ran().is_empty(), "no iptables at all");
+        tv.d.ports_out();
+        assert!(tv.runner.ran().is_empty());
     }
 }

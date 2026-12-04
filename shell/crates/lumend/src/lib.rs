@@ -14,7 +14,11 @@
 //! * `shell`: the shell started and kept (decision 15);
 //! * `screen-off`: LG's Screen Off at the shell's request (decision 16);
 //! * `link`: the shell's socket, in its jail. Its `status` carries what the
-//!   Privacy panel shows, which lumend reads itself (`privacy`).
+//!   Privacy panel shows, which lumend reads itself (`privacy`);
+//! * `ports`: S2's home-network rules, the TV's ports nobody at home uses
+//!   rejected from the LAN, one switch a group (`ports gateway on`):
+//!   `gateway`, `airplay`, `homekit` and `dlna`. Not one of the protocol's
+//!   parts (`lumend_proto::Part`): the shell doesn't show it yet.
 //!
 //! No network socket: clippy refuses std's network types and libc's raw
 //! sockets in this crate (clippy.toml). All `unsafe` is in `sys`.
@@ -33,6 +37,7 @@ pub mod link;
 pub mod log;
 pub mod modes;
 pub mod paths;
+pub mod ports;
 pub mod privacy;
 pub mod run;
 pub mod s1;
