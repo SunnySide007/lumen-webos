@@ -148,11 +148,12 @@ check_rules() {
 # /var/lib/lumen and Guard's folder as the door and the supervisor need them:
 # root's, writable by no one else, not links. Checked before anything is
 # pushed, so a folder they would refuse fails here and not as a boot without
-# Guard. Nothing is changed to make it so.
+# Guard. Only checked: nothing is changed to make it so. One not there yet
+# is made by the push, root's (Guard's folder 0755).
 check_folders() {
-    bad=$("$TV" run "mkdir -p $DIR || exit 1
-        root_uid=0
+    bad=$("$TV" run "root_uid=0
         for f in /var/lib/lumen $DIR; do
+            if [ ! -e \$f ] && [ ! -L \$f ]; then continue; fi
             if [ -L \$f ] || [ ! -d \$f ]; then echo \"\$f is a link, or not a folder\"; continue; fi
             set -- \$(ls -ldn \$f)
             case \$1 in ?????[!w]??[!w]*) ;; *) echo \"\$f is writable by others (\$1)\"; continue ;; esac
@@ -184,7 +185,7 @@ cmd_push() {
         staged=\$(cd $STAGE && for f in lumen-guard; do sha256sum <\$f | cut -d' ' -f1; done; for f in $list; do sha256sum <rules/\$f | cut -d' ' -f1; done; sha256sum <boot-hook | cut -d' ' -f1)
         staged=\$(echo \$staged)
         [ \"\$staged\" = '$want' ] || { rm -rf $STAGE; exit 1; }
-        mkdir -p $DIR
+        mkdir -p -m 755 $DIR
         sh -n $STAGE/boot-hook
         cp $STAGE/lumen-guard $DIR/lumen-guard.tmp && chmod 755 $DIR/lumen-guard.tmp && mv $DIR/lumen-guard.tmp $DIR/lumen-guard
         rm -rf $DIR/rules.new $DIR/rules.old
@@ -227,6 +228,8 @@ cmd_status() {
     fi
     # Single quotes on purpose: this runs on the TV. The supervisor's lines
     # in its log carry "lumen-guard supervise:"; Guard's own, "lumen-guard:".
+    # It counts as running once Guard is in place: the mount, and both nat
+    # rules, which it adds last.
     # shellcheck disable=SC2016
     "$TV" run 'hook=/var/lib/webosbrew/init.d/lumen-guard dir=/var/lib/lumen/guard log=/var/lib/lumen/log/lumen-guard.log
         if [ -f $hook ]; then echo "on the TV:    hook $(sha256sum < $hook | cut -d" " -f1)"; else echo "on the TV:    hook not installed"; fi
@@ -238,7 +241,8 @@ cmd_status() {
         owner() { set -- $(ls -ldn "$1" 2>/dev/null); echo "${3:-}"; }
         named() { p=$(cat "$1" 2>/dev/null); case $p in "" | *[!0-9]*) return 1 ;; esac; [ "$(owner /proc/$p)" = "$root_uid" ] || return 1; tr "\0" " " 2>/dev/null </proc/$p/cmdline | grep -q "$2" || return 1; echo "$p"; }
         if spid=$(named $dir/supervisor.pid "lumen-guard supervise"); then
-            if [ /var/lib/misc/resolv.conf -ef $dir/resolv.conf ]; then echo "Supervisor: running, pid $spid"; else echo "Supervisor: starting, pid $spid (Guard is not in place yet)"; fi
+            rules=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--to-destination 127.0.0.2:53$")
+            if [ /var/lib/misc/resolv.conf -ef $dir/resolv.conf ] && [ "${rules:-0}" -ge 2 ]; then echo "Supervisor: running, pid $spid"; else echo "Supervisor: starting, pid $spid (Guard is not in place yet)"; fi
         else echo "Supervisor: not running"; spid=; fi
         last=$(grep "lumen-guard supervise: " $log 2>/dev/null | tail -n 1)
         if [ -n "$last" ]; then echo "Supervisor, last line: $last"; fi

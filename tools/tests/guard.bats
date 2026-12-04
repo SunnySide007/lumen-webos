@@ -84,8 +84,8 @@ EOF
     # to .1) or, with FAKE_NO_LOG, why not on stderr, then Guard in place
     # through the fake mount and iptables, and a fail-open on SIGTERM.
     # FAKE_SAYS makes it say that line and end instead; FAKE_STARTING, stay
-    # in its probe loop with nothing in place. `--listen` is a forwarder, an
-    # old hook's, that runs until SIGTERM.
+    # in its start-up with nothing in place (or, =mounted, only the mount).
+    # `--listen` is a forwarder, an old hook's, that runs until SIGTERM.
     cat >"$T/guard/lumen-guard" <<'EOF'
 #!/bin/sh
 echo "guard $*" >>"$CALLS"
@@ -119,6 +119,11 @@ if [ "$1" = supervise ]; then
         exit 0
     fi
     if [ -n "${FAKE_STARTING:-}" ]; then
+        # =mounted: as while its check through Guard waits, before the rules.
+        if [ "$FAKE_STARTING" = mounted ]; then
+            printf '# Lumen Guard\nnameserver 127.0.0.2\nnameserver 127.0.0.1\n' >"$T/guard/resolv.conf"
+            mount --bind "$T/guard/resolv.conf" "$T/misc/resolv.conf"
+        fi
         trap 'exit 0' TERM
         while :; do "$REAL_SLEEP" 0.2 & wait $!; done
     fi
@@ -431,6 +436,7 @@ door_refuses() {
     [[ "$output" == *"guard: not started; a Guard with no supervisor runs"* ]]
     not grep -q '^guard supervise' "$CALLS"
     kill -0 "$g"
+    kill "$g"
 }
 
 @test "guard-apply.sh says when the supervisor is still starting, and so does a second run" {
@@ -445,6 +451,49 @@ door_refuses() {
     [[ "$output" == *"guard: the supervisor (pid $spid) is still starting: Guard is not in place yet; nothing done"* ]]
     [[ "$output" == *"guard: still starting"* ]]
     [ "$(grep -c '^guard supervise' "$CALLS")" -eq 1 ]
+}
+
+@test "guard-apply.sh counts the mount without the rules as still starting" {
+    FAKE_STARTING=mounted PATH="$T/bin:$PATH" "$T/guard/lumen-guard" supervise </dev/null >/dev/null 2>&1 3>&- &
+    wait_call '^mount --bind '
+    spid=$(cat "$T/guard/supervisor.pid")
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: the supervisor (pid $spid) is still starting: Guard is not in place yet; nothing done"* ]]
+    # With one rule in, still not; with both, it runs.
+    echo "$UDP_RULE" >"$T/nat"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is still starting"* ]]
+    echo "$TCP_RULE" >>"$T/nat"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"guard: the supervisor already runs (pid $spid); nothing done"* ]]
+}
+
+@test "guard-apply.sh runs the pushed door only from folders and a file that are root's alone" {
+    chmod 666 "$T/guard/boot-hook"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: $T/guard/boot-hook is writable by others (-rw-rw-rw-"*"; nothing run"* ]]
+    chmod 644 "$T/guard/boot-hook"
+    mv "$T/guard/boot-hook" "$T/hook.real"
+    ln -s "$T/hook.real" "$T/guard/boot-hook"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: no $T/guard/boot-hook, or a link; nothing run"* ]]
+    rm "$T/guard/boot-hook"
+    mv "$T/hook.real" "$T/guard/boot-hook"
+    chmod 775 "$T/guard"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: $T/guard is writable by others (drwxrwxr-x"* ]]
+    chmod 755 "$T/guard"
+    sed -i "s|^ROOT_UID=.*|ROOT_UID=$(($(id -u) + 1))|" "$T/guard-apply.sh"
+    PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"guard: $T/lumen is owned by uid $(id -u), not root; nothing run"* ]]
+    not grep -q '^guard supervise' "$CALLS"
 }
 
 @test "guard-apply.sh and guard-undo.sh count only root's processes as the supervisor or Guard" {
@@ -466,14 +515,15 @@ door_refuses() {
     [[ "$output" == *"Guard not running"* ]]
     kill -0 "$spid"
     kill -0 "$g"
-    # guard-apply.sh sees neither, so it runs the door.
+    # guard-apply.sh sees neither, so it goes on to start one, and gets as
+    # far as the folders, which by the same uid are not root's.
     echo "$g" >"$T/guard/lumen-guard.pid"
-    rm "$T/guard/boot-hook"
-    printf '#!/bin/sh\necho "door ran" >>"$CALLS"\n' >"$T/guard/boot-hook"
     PATH="$T/bin:$PATH" run sh "$T/guard-apply.sh" 3>&-
+    [ "$status" -eq 1 ]
     [[ "$output" != *"runs with no supervisor"* ]]
     [[ "$output" != *"already runs"* ]]
-    grep -qx 'door ran' "$CALLS"
+    [[ "$output" != *"still starting"* ]]
+    [[ "$output" == *"not root; nothing run"* ]]
     kill "$g"
 }
 
@@ -766,6 +816,20 @@ guardctl() {
     [[ "$output" == *"/var/lib/lumen is owned by uid $(id -u), not root"* ]]
     not grep -q '^push|' "$CALLS"
     [ -z "$(ls -A "$l/guard")" ]
+}
+
+@test "guard.sh push only checks the folders, and makes Guard's, root's, when it isn't there yet" {
+    fake_tv
+    rmdir "$R/var/lib/lumen/guard"
+    guardctl push
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SHA-256 checked"* ]]
+    [ "$(stat -c '%a %u' "$R/var/lib/lumen/guard")" = "755 $(id -u)" ]
+    # The check itself makes and changes nothing: only push's own copy does.
+    grep -qx 'run|root_uid=0' "$CALLS"
+    check=$(sed -n '/^run|root_uid=0$/,/done|$/p' "$CALLS")
+    [[ "$check" == *"for f in /var/lib/lumen /var/lib/lumen/guard"* ]]
+    not grep -Eq '\b(mkdir|chmod|chown|rm|mv|cp|touch)\b' <<<"$check"
 }
 
 @test "guard.sh install pushes, moves the hook into place whole, then runs it once" {
@@ -1078,6 +1142,11 @@ EOF
     [[ "$output" == *"Supervisor: starting, pid $pid (Guard is not in place yet)"* ]]
     printf '%s\n' "$OURS" >"$R/var/lib/lumen/guard/resolv.conf"
     PATH="$T/bin:$PATH" mount --bind "$R/var/lib/lumen/guard/resolv.conf" "$R/var/lib/misc/resolv.conf"
+    # The mount alone: its check through Guard still waits, no rules yet.
+    guardctl status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Supervisor: starting, pid $pid"* ]]
+    printf '%s\n%s\n' "$UDP_RULE" "$TCP_RULE" >"$T/nat"
     guardctl status
     kill "$pid"
     [ "$status" -eq 0 ]

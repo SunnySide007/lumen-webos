@@ -6,7 +6,9 @@
 #
 # Runs the door, from the copy tools/guard.sh push left in
 # /var/lib/lumen/guard/boot-hook, which starts the supervisor
-# (`lumen-guard supervise`) from the binary beside it. That copy is not in
+# (`lumen-guard supervise`) from the binary beside it; it runs that copy
+# only if it, Guard's folder and /var/lib/lumen are root's, writable by no
+# one else and not links, as the door checks the binary. That copy is not in
 # init.d, so a reboot undoes everything; guard-undo.sh does without one. It
 # follows the supervisor's log (/var/lib/lumen/log/lumen-guard.log) until the
 # start-up ends, at most about five minutes, then prints it,
@@ -15,7 +17,8 @@
 # supervisor with no safe log folder (it says why) starts Guard unlogged, so
 # there is nothing to follow: exit status 1, and tools/guard.sh status after
 # five minutes. It starts nothing while a supervisor runs (it says whether
-# that one has put Guard in place or is still starting), nor beside a Guard
+# that one has put Guard in place, the mount and both nat rules, or is still
+# starting), nor beside a Guard
 # that runs with no supervisor (an old hook's, or one whose supervisor
 # died), which guard-undo.sh takes down first. Safe to run twice. busybox sh.
 
@@ -64,10 +67,33 @@ named() {
     echo "$p"
 }
 
-# Guard's resolv.conf shows at connman's path: Guard is in place.
+# Guard is in place: its resolv.conf shows at connman's path, and both nat
+# rules are in, which the supervisor adds last, after its check through
+# Guard (the mount alone shows while that check still waits).
 in_place() {
     # shellcheck disable=SC3013 # busybox's test has -ef
-    [ "$RESOLV" -ef "$OURS" ]
+    [ "$RESOLV" -ef "$OURS" ] || return 1
+    n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--to-destination $LISTEN\$")
+    [ "${n:-0}" -ge 2 ]
+}
+
+# Why root shouldn't run what is at $1, or nothing: it must be there, not a
+# link, root's and writable by no one else (the door's own checks).
+unsafe_path() {
+    if [ ! -e "$1" ] || [ -L "$1" ]; then
+        echo "no $1, or a link"
+        return
+    fi
+    # shellcheck disable=SC2046,SC2012 # ls -ldn's mode and owner, as words
+    set -- "$1" $(ls -ldn "$1")
+    case $2 in
+        ?????[!w]??[!w]*) ;;
+        *)
+            echo "$1 is writable by others ($2)"
+            return
+            ;;
+    esac
+    [ "$4" = "$ROOT_UID" ] || echo "$1 is owned by uid $4, not root"
 }
 
 outcome=
@@ -85,6 +111,15 @@ elif g=$(named "$PIDFILE" "lumen-guard --listen $LISTEN"); then
     echo "guard: Guard (pid $g) runs with no supervisor; tools/guard.sh remove or guard-undo.sh first"
     outcome=alone
 else
+    # Root runs the pushed door only as the door runs the binary: from
+    # folders and a file that are root's alone.
+    for f in /var/lib/lumen "$DIR" "$DIR/boot-hook"; do
+        why=$(unsafe_path "$f")
+        if [ -n "$why" ]; then
+            echo "guard: $why; nothing run"
+            exit 1
+        fi
+    done
     # The supervisor moves its last log to $LOG.1 and makes $LOG anew in its
     # first moments, after the door has returned: only a $LOG that is not
     # the file there before is this run's.
