@@ -8,7 +8,7 @@
 # Every download is pinned to a version and, where the source publishes one, a
 # checksum, so two builds of the same commit use the same tools.
 
-FROM ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 # webosbrew's buildroot SDK: GCC 12 targeting arm-webos-linux-gnueabi, the
 # same toolchain family plx-native and moonlight-tv build with.
@@ -16,7 +16,8 @@ ARG WEBOS_SDK_URL=https://github.com/openlgtv/buildroot-nc4/releases/download/20
 ARG WEBOS_SDK_SHA256=2230a6351e5cce6fcb9d4fdcb4697335f223995401ef969c81744aaeb14c5344
 # Keep in step with shell/rust-toolchain.toml.
 ARG RUST_VERSION=1.99.0
-# LG's packager needs Node 20 or newer; Ubuntu 24.04 ships 18.
+# LG's packager needs Node 20 or newer. A pinned build, not Ubuntu's, keeps it
+# the same whatever the base image ships.
 ARG NODE_VERSION=22.23.3
 ARG NODE_SHA256=df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
 ARG ARES_CLI_VERSION=3.2.6

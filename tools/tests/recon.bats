@@ -5,6 +5,15 @@
 # dropbear and initctl programs and fixture files, with a stand-in for
 # tools/tv.sh in a temporary copy of the tools. None of these reach a TV.
 
+# The fake processes are copies of this program under other names. A copy of
+# sleep won't do: the coreutils of Ubuntu 26.04 are one program that picks its
+# tool from the name it runs under, so a copy named dropbear exits at once.
+setup_file() {
+    export SLEEPER="$BATS_FILE_TMPDIR/sleeper"
+    printf '#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n' >"$SLEEPER.c"
+    gcc -o "$SLEEPER" "$SLEEPER.c"
+}
+
 setup() {
     TMP="$BATS_TEST_TMPDIR"
     TOOLS="$BATS_TEST_DIRNAME/.."
@@ -103,12 +112,12 @@ EOF
 }
 
 # Processes the survey looks for: a bootd, a Home and a dropbear, each a copy of
-# sleep under that name so that /proc shows it.
+# the sleeper under that name so that /proc shows it.
 start_fake_processes() {
     mkdir -p "$TMP/proc"
     : >"$TMP/pids"
     for name in bootd com.webos.app.home dropbear; do
-        cp "$(command -v sleep)" "$TMP/proc/$name"
+        cp "$SLEEPER" "$TMP/proc/$name"
         "$TMP/proc/$name" 60 >/dev/null 2>&1 3>&- &
         echo $! >>"$TMP/pids"
     done
@@ -196,11 +205,11 @@ make_platform_tree() {
     printf '\177ELF\0' >"$TMP/tv/bin/iconnectivity"
 }
 
-# A shell for the survey to find: a copy of sleep named lumen-shell, with the
-# names it may read and two it must not.
+# A shell for the survey to find: a copy of the sleeper named lumen-shell, with
+# the names it may read and two it must not.
 start_fake_shell() {
     mkdir -p "$TMP/proc"
-    cp "$(command -v sleep)" "$TMP/proc/lumen-shell"
+    cp "$SLEEPER" "$TMP/proc/lumen-shell"
     env -i APPID=io.github.sunnyside007.lumen.shell WAYLAND_DISPLAY=wayland-0 \
         XDG_RUNTIME_DIR=/tmp/xdg PLEX_TOKEN=not-for-the-report-1 HOME=/not-for-the-report-2 \
         "$TMP/proc/lumen-shell" 60 >/dev/null 2>&1 3>&- &
@@ -670,7 +679,9 @@ EOF
 }
 
 @test "the platform survey prints every time in UTC, whatever the TV's zone" {
-    export TZ=PST8PDT
+    # A POSIX rule needs no zone file; the bare name PST8PDT is a legacy link
+    # that the base image need not ship.
+    export TZ=PST8PDT,M3.2.0,M11.1.0
     [[ "$(date +%z)" == -0[78]00 ]]
     run_platform
     [ "$status" -eq 0 ]

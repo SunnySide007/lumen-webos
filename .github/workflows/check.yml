@@ -1,19 +1,23 @@
 # Runs `make check` in the build container, through tools/dev.sh, exactly as a
-# contributor does before opening a pull request. It runs on pull requests and
-# release tags only: pushes are checked locally by .githooks/pre-push, and work
-# lands in batches, one pull request per milestone.
+# contributor does before opening a pull request, then builds everything that
+# goes on the TV (the shell's IPK, lumend, lumen-ctl, lumen-remote and Lumen
+# Guard) and keeps it as an artifact. It runs on pull requests, on every push
+# to main (.githooks/pre-push checks a push before it leaves the PC) and on
+# release tags, so each commit on main has a build to install.
 name: check
 
 on:
   pull_request:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
-# A newer push to the same pull request replaces a run still in progress.
+# A newer push to the same pull request replaces a run still in progress. On
+# main every commit keeps its own run, and with it its TV build.
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -47,3 +51,20 @@ jobs:
 
       - name: make check
         run: sh tools/dev.sh make check
+
+      # make check never packages, so this also catches a broken ares-package
+      # or fix_modes.py before anyone installs the build.
+      - name: TV build
+        run: sh tools/dev.sh make ipk lumend ctl web guard
+
+      - name: Keep the TV build
+        uses: actions/upload-artifact@v7
+        with:
+          name: lumen-tv-${{ github.sha }}
+          path: |
+            dist/*.ipk
+            dist/lumend/
+            dist/ctl/
+            dist/web/
+            dist/guard/
+          if-no-files-found: error
