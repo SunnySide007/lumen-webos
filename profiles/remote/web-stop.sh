@@ -17,18 +17,19 @@ DIR=/var/lib/lumen/remote
 BIN=$DIR/lumen-remote
 PORT=8443
 
-# The binary's stop, at most 20 s: busybox before 1.30 takes `timeout -t
-# SECONDS`, later ones `timeout SECONDS`. Without a timeout command it is
-# not asked, since a hang would hold the undo.
+# The binary's stop, at most 20 s, then SIGKILL, which no binary can
+# ignore: busybox before 1.30 (the B9's) takes `timeout -s SIG -t
+# SECONDS`, later ones and coreutils `timeout -s SIG SECONDS`. Without a
+# timeout command it is not asked, since a hang would hold the undo.
 binary_stop() {
     if [ ! -x $BIN ]; then
         echo "web-stop: no $BIN; web-stop.sh does it alone"
         return 0
     fi
-    if timeout -t 1 true 2>/dev/null; then
-        set -- timeout -t 20
-    elif timeout 1 true 2>/dev/null; then
-        set -- timeout 20
+    if timeout -s KILL -t 1 true 2>/dev/null; then
+        set -- timeout -s KILL -t 20
+    elif timeout -s KILL 1 true 2>/dev/null; then
+        set -- timeout -s KILL 20
     else
         echo "web-stop: no timeout command, so lumen-remote stop is not asked; web-stop.sh does it alone"
         return 0

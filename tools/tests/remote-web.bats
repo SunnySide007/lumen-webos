@@ -33,15 +33,28 @@ case $1 in
 esac
 EOF
     # lumen-remote: a script that says what the real one would, and for
-    # stop does it to this fake TV (FAKE_BIN=fails: a binary that crashes).
+    # stop does it to this fake TV. FAKE_BIN=fails: a binary that crashes;
+    # FAKE_BIN=ignores-term: one that ignores SIGTERM and hangs for 10 s.
     cat >"$T/lumen-remote" <<'EOF'
 #!/bin/sh
 echo "bin|$*" >>"$CALLS"
 echo "parent|$(tr '\0' ' ' <"/proc/$PPID/cmdline")" >>"$CALLS"
-if [ "${FAKE_BIN:-}" = fails ]; then
-    echo "Illegal instruction" >&2
-    exit 132
-fi
+case ${FAKE_BIN:-} in
+    fails)
+        echo "Illegal instruction" >&2
+        exit 132
+        ;;
+    ignores-term)
+        trap '' TERM
+        i=0
+        while [ $i -lt 100 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        echo "bin|woke" >>"$CALLS"
+        exit 0
+        ;;
+esac
 case $1 in
     start)
         echo "lumen-remote start: lumen-remote runs (pid 4242), at https://192.168.86.20:8443"
@@ -93,6 +106,22 @@ case $1 in
     *) exit 2 ;;
 esac
 EOF
+    # The fake timeouts' box: PROG in the background, the signal $sig
+    # after 1 s whatever the seconds asked (the tests check the box, not
+    # the clock), and PROG's status.
+    cat >"$T/box.sh" <<'EOF'
+"$@" &
+pid=$!
+(
+    sleep 1
+    kill -s "$sig" "$pid"
+) >/dev/null 2>&1 &
+watch=$!
+wait "$pid"
+status=$?
+kill "$watch" 2>/dev/null
+exit "$status"
+EOF
     chmod +x "$T/tv.sh" "$T/dev.sh" "$T/lumen-remote" "$T/bin/"*
     printf 'IP:192.168.86.20\nDNS:lumen-tv.lan\n' >"$T/ca/names"
     echo "the TV's certificate" >"$T/ca/server.crt"
@@ -138,6 +167,78 @@ serve() {
 
 serving() {
     pgrep -f "^$D/lumen-remote " >/dev/null
+}
+
+# busybox's timeout before 1.30, as on the B9: `timeout [-t SECS] [-s SIG]
+# PROG ARGS`, and nothing without -t. It logs each run.
+old_timeout() {
+    cat >"$T/bin/timeout" <<'EOF'
+#!/bin/sh
+echo "timeout $*" >>"$CALLS"
+sig=TERM secs=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -t) secs=$2 && shift 2 ;;
+        -s) sig=$2 && shift 2 ;;
+        -*) exit 1 ;;
+        *) break ;;
+    esac
+done
+[ -n "$secs" ] || exit 1
+. "$T/box.sh"
+EOF
+    chmod +x "$T/bin/timeout"
+}
+
+# busybox's from 1.30, and coreutils': `timeout [-s SIG] SECS PROG ARGS`.
+new_timeout() {
+    cat >"$T/bin/timeout" <<'EOF'
+#!/bin/sh
+echo "timeout $*" >>"$CALLS"
+sig=TERM
+while [ $# -gt 0 ]; do
+    case $1 in
+        -s) sig=$2 && shift 2 ;;
+        -*) exit 125 ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 1 ] || exit 125
+shift
+. "$T/box.sh"
+EOF
+    chmod +x "$T/bin/timeout"
+}
+
+# No timeout command: what sh says for one it can't find.
+no_timeout() {
+    cat >"$T/bin/timeout" <<'EOF'
+#!/bin/sh
+echo "timeout $*" >>"$CALLS"
+echo "sh: timeout: not found" >&2
+exit 127
+EOF
+    chmod +x "$T/bin/timeout"
+}
+
+# web stop with a lumen-remote stop that ignores SIGTERM, a server and its
+# rule; "$1" is the timeout run expected around the binary.
+stop_a_binary_that_ignores_sigterm() {
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    started=$(date +%s)
+    FAKE_BIN=ignores-term remote web stop
+    [ "$status" -eq 0 ]
+    # The box held: SIGKILL ended it within seconds, before it woke.
+    grep -qx "$1" "$CALLS"
+    grep -qx 'bin|stop' "$CALLS"
+    ! grep -q '^bin|woke' "$CALLS"
+    [ $(($(date +%s) - started)) -lt 8 ]
+    [[ "$output" == *"web-stop: lumen-remote stop failed (status "* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
+    [ ! -s "$T/rules" ]
+    ! serving
 }
 
 # What tools/remote.sh install leaves, enough for web install.
@@ -308,6 +409,33 @@ iptables -L INPUT -n --line-numbers" ]
     [ "$status" -eq 0 ]
     [[ "$output" == *"web-stop: lumen-remote stop failed (status "* ]]
     [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [ ! -s "$T/rules" ]
+    ! serving
+}
+
+@test "busybox's old timeout ends a lumen-remote stop that ignores SIGTERM with SIGKILL" {
+    web_installed
+    old_timeout
+    stop_a_binary_that_ignores_sigterm "timeout -s KILL -t 20 $D/lumen-remote stop"
+}
+
+@test "a newer timeout ends a lumen-remote stop that ignores SIGTERM with SIGKILL" {
+    web_installed
+    new_timeout
+    stop_a_binary_that_ignores_sigterm "timeout -s KILL 20 $D/lumen-remote stop"
+}
+
+@test "without a timeout command web stop asks no binary, and does it alone" {
+    web_installed
+    no_timeout
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    FAKE_BIN=ignores-term remote web stop
+    [ "$status" -eq 0 ]
+    ! grep -q '^bin|' "$CALLS"
+    [[ "$output" == *"web-stop: no timeout command, so lumen-remote stop is not asked; web-stop.sh does it alone"* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
     [ ! -s "$T/rules" ]
     ! serving
 }
