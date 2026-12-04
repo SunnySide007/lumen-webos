@@ -277,7 +277,7 @@ if [ -d "$APP_DIR" ]; then
     show ls -la "$APP_DIR"
     if command -v stat >/dev/null 2>&1; then
         for f in "$APP_DIR" "$APP_DIR/appinfo.json" "$APP_DIR/lumen-shell" \
-            "$APP_DIR/lumen-icons.sh" "$APP_DIR/lg-icons"; do
+            "$APP_DIR/lg-icons"; do
             if [ -e "$f" ]; then show stat "$f"; fi
         done
     else

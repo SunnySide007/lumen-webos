@@ -395,13 +395,14 @@ relaunch_plain() {
 }
 
 # Waits for the icon copy of the start after $1 to end: the log's `lumend
-# icons` line, lumend's answer to the shell's one ask after its first list
-# (docs/specs/icons.md). 1 if none came in time.
+# icons` line, lumend's answer to the shell's ask after its first list
+# (docs/specs/icons.md), or `luna exec`, the line a build from before M5
+# writes (the last good one may be such a build). 1 if none came in time.
 icons_settled() {
     waited=0
     while [ $waited -lt "$ICON_COPY_S" ]; do
         sleep 2
-        if tv_step logsince "SINCE=$1" 2>/dev/null | grep -q '\] lumend icons: '; then
+        if tv_step logsince "SINCE=$1" 2>/dev/null | grep -qE '\] (lumend icons|luna exec): '; then
             return 0
         fi
         waited=$((waited + 2))
