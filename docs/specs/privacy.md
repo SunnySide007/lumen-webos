@@ -397,11 +397,13 @@ plan is under "G2 on the TV".
   then they start `lumen-guard supervise` in the background (stdin and
   stdout `/dev/null`, SIGHUP ignored) and return at once. The supervisor
   (`src/supervise/`) closes every descriptor it inherited past stderr,
-  checks the kill switch again, checks both folders again (and stops,
-  nothing done, if either fails), and takes an `flock` on
-  `/var/lib/lumen/guard/supervisor.pid`, a file of root's that no one else
-  can read or write, which also holds its pid; while another supervisor
-  holds it, it does nothing. It logs to
+  checks the kill switch again, checks both folders again, and takes an
+  `flock` on `/var/lib/lumen/guard/supervisor.pid`, a file of root's that
+  no one else can read or write, which also holds its pid; while another
+  supervisor holds it, it does nothing. A folder that fails, or a lock it
+  can't trust, stops it with "nothing done" on the door's stderr only: it
+  can't then tell whether another supervisor owns the log, so it leaves the
+  log alone. It logs to
   `/var/lib/lumen/log/lumen-guard.log`, Guard's own lines with its own,
   keeping the run before as `lumen-guard.log.1`; never to `/tmp`, which the
   app jails share. When the log folder is a link, or writable or owned by
@@ -416,9 +418,11 @@ plan is under "G2 on the TV".
   `/var/lib/connman/*/settings`, else an IPv4 address the owner wrote to
   `/var/lib/lumen/guard/upstream`, read only if that is a plain file of
   root's, with one link, that no one else can write; never loopback). It
-  starts Guard as its child, then lowers its own OOM score adjustment to
-  -900 (Guard keeps the one it started with, so short of memory the kernel
-  ends Guard, which the supervisor fails open for, first), keeps Guard's
+  starts Guard as its child, then orders their OOM score adjustments so
+  that short of memory the kernel ends Guard, which the supervisor fails
+  open for, first: from the score both inherited, it lowers its own to -900
+  unless it is lower already, and raises Guard's to 0 if it inherited less,
+  and logs all three. It keeps Guard's
   pid in `/var/lib/lumen/guard/lumen-guard.pid`, and waits up to about five
   minutes for Guard to answer a lookup of its own (as `lumen-guard --probe
   127.0.0.2:53` does). Guard sends nothing back when the router is silent,
@@ -443,7 +447,9 @@ plan is under "G2 on the TV".
 - **Fails open:** if any of those steps fails, the supervisor unmounts
   every copy of the mount, removes the rules and stops Guard (SIGTERM, so it
   writes its status, then SIGKILL after 5 s), in that order, so lookups go
-  through connman to the router as before, and logs why. Once the steps
+  through connman to the router as before, and logs why and how each step
+  went (`resolv.conf is connman's` or `FAILED to unmount …`, then `no nat
+  rules` or `FAILED to remove a nat rule`). Once the steps
   pass, it stays as Guard's watchdog:
   - every 5 s it checks that Guard is alive, the kill switch is absent, the
     mount is still there and `/etc/resolv.conf` still names 127.0.0.2,
@@ -455,7 +461,9 @@ plan is under "G2 on the TV".
   get no answer, or when the supervisor gets SIGTERM (then it exits; a
   SIGTERM before Guard starts, or while it waits for Guard's answer, ends
   the start-up with nothing in place). A panic, which the release build
-  turns into an abort, runs a hook that does the same, best effort: the
+  turns into an abort, runs a hook that does the same, best effort, with
+  the same retries (a pause after a failed unmount, a listing tried again a
+  second later, a rule deleted by its number when its spec is refused): the
   unmount, the rules out, SIGTERM to Guard. Guard isn't restarted. A
   reboot clears the mount and the rules anyway (P3).
   That is how the supervisor keeps safety rules 4 and 5: the start-up is
@@ -474,7 +482,8 @@ plan is under "G2 on the TV".
   `tests/supervise.rs`: a refused mount fails open and the run writes only
   its own files, SIGTERM fails open and Guard is waited for, a second
   supervisor leaves the first one's log alone, and, where `unshare -m`
-  works, the real bind mount and its read-only remount). What it keeps
+  works, the real bind mount and its read-only remount; the build
+  container has no CAP_SYS_ADMIN, so `make check` skips that one). What it keeps
   from the hook, unchanged: the status file, the pid file and what it
   names, the log's path and its `.1`, the nat rules word for word, the
   mount and its read-only remount, and the wording of the messages
@@ -485,18 +494,22 @@ plan is under "G2 on the TV".
   0644 whatever its mode was; a Guard sent SIGKILL is waited for 5 s at
   most; when `iptables -t nat -S` fails, removing the rules counts as
   failed (the hook took it for "no rules") and no rule is added; a failed
-  listing or add is tried once more; and a Guard with no supervisor is
-  left alone, with a line that says what takes it down.
-- **By hand first** (rule 3): `tools/guard.sh push` first checks that
-  `/var/lib/lumen` and `/var/lib/lumen/guard` are root's, writable by no
-  one else and not links, and pushes nothing when they are not (the door
-  would start nothing); then it puts the binary, the rules and an inert
-  copy of the door in `/var/lib/lumen/guard/`.
-  `tools/tv.sh script profiles/privacy/guard-apply.sh` runs that copy and
-  follows the supervisor's log until the start-up ends, then reports how it
-  went, with `/etc/resolv.conf` and the mount. With a supervisor already
-  running it starts nothing and says whether that one has Guard in place
-  or is still starting; beside a Guard with no supervisor it starts
+  listing or add is tried once more; the fail-open line names how the
+  unmount and the rules each went (the hook's could say "no nat rules;
+  FAILED to remove a nat rule"); and a Guard with no supervisor is left
+  alone, with a line that says what takes it down.
+- **By hand first** (rule 3): `tools/guard.sh push` first checks, and
+  only checks, that `/var/lib/lumen` and `/var/lib/lumen/guard` are root's,
+  writable by no one else and not links, and pushes nothing when they are
+  not (the door would start nothing); then it puts the binary, the rules
+  and an inert copy of the door in `/var/lib/lumen/guard/` (made 0755 if it
+  isn't there yet).
+  `tools/tv.sh script profiles/privacy/guard-apply.sh` runs that copy, only
+  if it and both folders pass the door's own checks, and follows the
+  supervisor's log until the start-up ends, then reports how it went, with
+  `/etc/resolv.conf` and the mount. With a supervisor already running it
+  starts nothing and says whether that one has Guard in place (the mount
+  and both rules) or is still starting; beside a Guard with no supervisor it starts
   nothing and says to take that one down first. `tools/guard.sh status`
   says the same. All three count a pid only when it is a process of
   root's with the expected command line. `guard-undo.sh` (or a reboot)
@@ -506,9 +519,9 @@ plan is under "G2 on the TV".
   connman's file. After that, `tools/guard.sh install` adds the door and
   `remove` takes it away. `tools/uninstall-all.sh` runs `guard-undo.sh`
   before it deletes `/var/lib/lumen`.
-- **Small surface:** about 5,200 lines of Rust besides its tests, doc
+- **Small surface:** about 5,400 lines of Rust besides its tests, doc
   comments included (G1 was about 1,400, G2 about 2,500, G3 about 3,500;
-  the supervisor is about 1,500 of them): `std`, and the `libc` crate in
+  the supervisor is about 1,600 of them): `std`, and the `libc` crate in
   one module (`sys.rs`: the DSCP mark, `poll`, signals, the local date, the
   effective uid, the `getauxval` shim, and for the supervisor the bind
   mount, its read-only remount, the unmount, the redirect of its output
