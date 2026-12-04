@@ -529,6 +529,16 @@ stop_without_asking() {
     stop_without_asking "$D/lumen-remote is not a program, so it is not asked"
 }
 
+@test "web status says so when it cannot list INPUT" {
+    installed
+    reject 192.168.86.0/24 >"$T/rules"
+    remote web status
+    [[ "$output" == *"8443 rule: in place"* ]]
+    FAKE_NO_LIST=1 remote web status
+    [[ "$output" == *"8443 rule: FAILED to list INPUT"* ]]
+    [[ "$output" != *"8443 rule: none"* ]]
+}
+
 @test "web stop fails when it cannot list INPUT, and gives no all-clear" {
     installed
     reject 192.168.86.0/24 >"$T/rules"
