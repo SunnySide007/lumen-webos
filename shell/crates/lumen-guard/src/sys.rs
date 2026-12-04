@@ -10,17 +10,35 @@
 //! * the local date, for the counts since midnight;
 //! * the effective user, which the owner's control files must belong to.
 //!
+//! And for the supervisor (`lumen-guard supervise`, supervise.rs):
+//!
+//! * SIGTERM to the forwarder it started;
+//! * the bind mount of Guard's `resolv.conf` over connman's, made read-only,
+//!   and its undoing (`mount` and `umount2`, as busybox's `mount --bind`,
+//!   `mount -o remount,bind,ro` and `umount` call them);
+//! * its output moved to its log (`dup2`), SIGHUP ignored, SIGCHLD at its
+//!   default, and the descriptors it inherited closed.
+//!
 //! It also gives the TV build the one C function its old glibc lacks,
 //! `getauxval`, as lumen-shell's `compat.rs` does.
 
+use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddrV4, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::status::Date;
+
+/// `open`'s flag that refuses a link in the last part of the path.
+pub const O_NOFOLLOW: libc::c_int = libc::O_NOFOLLOW;
+/// `open`'s flag that keeps a FIFO from blocking the open; no change for a
+/// plain file.
+pub const O_NONBLOCK: libc::c_int = libc::O_NONBLOCK;
 
 /// Marks every packet the socket sends with `dscp` (0 to 63).
 pub fn set_dscp(sock: BorrowedFd<'_>, dscp: u8) -> io::Result<()> {
@@ -208,6 +226,153 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// SIGTERM to one process: the forwarder the supervisor started, sent only
+/// before it has been waited for, so its pid can't be anyone else's yet.
+pub fn terminate(pid: u32) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?;
+    if pid <= 1 {
+        return Err(io::Error::other("refusing pid 0 or 1"));
+    }
+    // SAFETY: kill takes two integers and touches no memory; a pid above 1
+    // names one process, never a group or every process.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// SIGHUP ignored from now on, by this process and every program it starts
+/// (an ignored signal stays ignored across exec): neither the supervisor nor
+/// the forwarder ends when the SSH session that ran guard-apply.sh closes.
+pub fn ignore_hangup() -> io::Result<()> {
+    // SAFETY: SIG_IGN installs no handler, so nothing runs on the signal;
+    // signal() takes two integers and touches no memory.
+    if unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// SIGCHLD back to its default, whatever the parent left: with it ignored
+/// the kernel reaps the forwarder by itself, and the supervisor could no
+/// longer wait for it or tell that it ended.
+pub fn default_child_signal() -> io::Result<()> {
+    // SAFETY: SIG_DFL installs no handler, so nothing runs on the signal;
+    // signal() takes two integers and touches no memory.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Closes every descriptor above stderr that this process inherited, so the
+/// supervisor and the forwarder it starts hold nothing of the caller's (a
+/// pipe that would keep an SSH session open, or a file of the boot's).
+///
+/// # Safety
+///
+/// Nothing in this process may own a descriptor above stderr yet: call it
+/// from `main` before anything opens a file, a socket or a pipe, and before
+/// a second thread starts. A `File` or socket opened earlier would be left
+/// holding a closed (and soon reused) descriptor.
+pub unsafe fn close_inherited_fds() {
+    // Listed first, then closed: the listing's own descriptor is closed when
+    // the iterator drops, before the loop, so it is among those that fail.
+    let fds: Vec<libc::c_int> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(dir) => dir
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .collect(),
+        Err(_) => return,
+    };
+    for fd in fds {
+        // SAFETY: close takes an integer and touches no memory. By this
+        // function's contract nothing in the process owns any of these
+        // descriptors (std opens nothing above 2 before `main`), so none is
+        // left dangling. A descriptor already closed only fails with EBADF.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
+}
+
+/// A bind mount of the file `source` over the file `target`, as busybox's
+/// `mount --bind` makes it. It lives in RAM and is gone at the next boot.
+pub fn bind_mount(source: &Path, target: &Path) -> io::Result<()> {
+    let (s, t) = (c_path(source)?, c_path(target)?);
+    // SAFETY: both are NUL-terminated paths that outlive the call; a bind
+    // mount reads no filesystem type and no data, so those are null.
+    let rc = unsafe {
+        libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Makes the bind mount at `target` read-only, as busybox's `mount -o
+/// remount,bind,ro source target` does: the flags it passes, less MS_SILENT,
+/// which only keeps some kernel messages out of the log.
+pub fn remount_bind_read_only(source: &Path, target: &Path) -> io::Result<()> {
+    let (s, t) = (c_path(source)?, c_path(target)?);
+    let flags = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+    // SAFETY: as in bind_mount; a remount of a bind changes only that
+    // mount's flags and reads no type or data.
+    let rc = unsafe {
+        libc::mount(
+            s.as_ptr(),
+            t.as_ptr(),
+            std::ptr::null(),
+            flags,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Takes the topmost mount at `target` away, as busybox's `umount` does, but
+/// never through a link in the last part of the path (UMOUNT_NOFOLLOW).
+pub fn unmount(target: &Path) -> io::Result<()> {
+    let t = c_path(target)?;
+    // SAFETY: a NUL-terminated path that outlives the call, and one flag.
+    if unsafe { libc::umount2(t.as_ptr(), libc::UMOUNT_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Points stdin at `input`, and stdout and stderr at `output`, as a shell's
+/// `<input >>output 2>&1` does: what this process and the programs it starts
+/// write goes there.
+pub fn redirect_stdio(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> io::Result<()> {
+    for (from, to) in [(input, 0), (output, 1), (output, 2)] {
+        // SAFETY: dup2 takes two descriptors and touches no memory. `from` is
+        // borrowed from a file that stays open for the call; 0 to 2 are the
+        // standard streams, which std reaches only by their numbers, so
+        // replacing them in one step leaves no handle dangling.
+        if unsafe { libc::dup2(from.as_raw_fd(), to) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// This boot's id (`/proc/sys/kernel/random/boot_id`), which a trial's mode
 /// file names so that a reboot ends the trial; `None` if the kernel lacks it.
 pub fn boot_id() -> Option<String> {
@@ -329,6 +494,13 @@ mod tests {
         assert!(!poller.ready(0));
         assert!(poller.ready(1));
         assert!(!poller.ready(2));
+    }
+
+    #[test]
+    fn never_signals_init_or_a_group() {
+        assert!(terminate(0).is_err());
+        assert!(terminate(1).is_err());
+        assert!(terminate(u32::MAX).is_err());
     }
 
     #[test]

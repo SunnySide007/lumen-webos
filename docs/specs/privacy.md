@@ -174,6 +174,10 @@ the hook failed open as designed. The hook was rebuilt around a
 `resolv.conf` mount, which had been proven by hand the same day, and the
 new hook passed its by-hand run later that day (b9.md, "Resolver"): the
 start, the lookups, the kill switch, a Wi-Fi drop and a hung Guard.
+**M7 (2026-12) moved that hook's work into the binary:** the hook, in
+busybox sh until then, is now a door that starts `lumen-guard supervise`,
+which does the same steps in the same order ("Started", "Fails open" and
+"The supervisor" below). Not yet tried on the TV.
 
 ```text
 lumen-guard --listen ADDR:PORT --upstream ADDR:PORT --rules DIR --log DIR --status FILE
@@ -182,6 +186,7 @@ lumen-guard --listen ADDR:PORT --upstream ADDR:PORT --rules DIR --log DIR --stat
             [--tls on|off] [--tls-file FILE] [--tls-server ADDR:PORT]...
             [--tls-name NAME] [--tls-ca FILE] [--clock-floor UNIX]
 lumen-guard --probe ADDR:PORT [--name NAME]
+lumen-guard supervise [--root DIR]
 ```
 
 **G3 was built on 2026-11-08** (lane K) and is off on the TV until the
@@ -199,7 +204,7 @@ plan is under "G2 on the TV".
   most 32 connections at once.
 - **What reaches it**, as measured on the B9 on 2026-10-31 (b9.md,
   "Resolver"):
-  - Most lookups, through `resolv.conf`. The hook bind-mounts a file
+  - Most lookups, through `resolv.conf`. The supervisor bind-mounts a file
     naming 127.0.0.2 over connman's `/var/lib/misc/resolv.conf`, which
     `/etc/resolv.conf` links to. Programs that start after the mount ask
     Guard directly. That includes every app launched after it, because the
@@ -273,7 +278,7 @@ plan is under "G2 on the TV".
     address, and once both have failed, lookups go to the router for 10 s,
     doubling after each further failure up to 5 min, then TLS is tried
     again.
-  - **Logged and shown:** Guard's log (the hook's,
+  - **Logged and shown:** Guard's log (the supervisor's,
     `/var/lib/lumen/log/lumen-guard.log`) has a line for every failure
     (`tls: …; this lookup goes in clear through the router`), for the start
     of each fallback (`FALLBACK: …`, with the reason) and for its end
@@ -330,7 +335,7 @@ plan is under "G2 on the TV".
   owner's file, would block a name it must resolve: the store
   (`us.lgtvsdp.com`, `lgtvsdp.com`, `us.lgeapi.com`), DRM
   (`www.googleapis.com`), Netflix, Prime Video, Plex, YouTube and Spotify
-  as `store-safe-check.sh` asks for them, and the hook's
+  as `store-safe-check.sh` asks for them, and the supervisor's
   `heartbeat.lumen.invalid` (`MUST_RESOLVE` in `rules.rs`). It keeps to
   logging and says why (`block_refused` in its status), and an owner file
   that would do it is refused whole, the earlier one kept.
@@ -360,7 +365,7 @@ plan is under "G2 on the TV".
   lower case, any octet but a letter, digit, `-` or `_` written `\DDD`, so
   a line can't be forged; a query whose question can't be read is logged
   as `- -`. Names only, no addresses or answers: every asker is on
-  loopback, so Guard can't tell which program asked. The hook's heartbeat
+  loopback, so Guard can't tell which program asked. The supervisor's heartbeat
   adds one `heartbeat.lumen.invalid` lookup a minute, which `tools/guard.sh
   log` leaves out of its summary. A line that can't be written
   (a full disk) is dropped and counted. It never leaves the TV unless
@@ -384,20 +389,44 @@ plan is under "G2 on the TV".
   the names it learned, the owner's rule count, the start time, upstream,
   DSCP and error counts. For `tools/guard.sh status` and a Privacy panel
   that says what was blocked today (G5, Phase 4's Control Center).
-- **Started** by `profiles/privacy/lumen-guard` in
-  `/var/lib/webosbrew/init.d`. It does nothing while the kill switch exists,
-  returns at once and logs to `/var/lib/lumen/log/lumen-guard.log`, keeping
-  the run before as `lumen-guard.log.1`; never to `/tmp`, which the app jails
-  share. When that folder or `/var/lib/lumen` is a link, or writable or owned
-  by anyone but root, the hook starts Guard all the same, unlogged, and
-  `tools/guard.sh status` says "no log". In the background it
-  finds the upstream (connman's newest `Nameservers=` line in
-  `/var/lib/connman/*/settings`, else an address the owner wrote to
-  `/var/lib/lumen/guard/upstream`, never loopback). It starts Guard, keeps
-  its pid in `/var/lib/lumen/guard/lumen-guard.pid`, and waits up to about
-  five minutes for `lumen-guard --probe 127.0.0.2:53` to get an answer.
-  Guard sends nothing back when the router is silent, so an answer proves
-  Guard and the router behind it. Then the hook:
+- **Started** by the door, `profiles/privacy/lumen-guard` in
+  `/var/lib/webosbrew/init.d`: some thirty lines of busybox sh that do
+  nothing while the kill switch exists, and nothing unless
+  `/var/lib/lumen`, `/var/lib/lumen/guard` and the binary in it are root's,
+  writable by no one else and not links (the checks lumend's door makes);
+  then they start `lumen-guard supervise` in the background (stdin and
+  stdout `/dev/null`, SIGHUP ignored) and return at once. The supervisor
+  (`src/supervise/`) closes every descriptor it inherited past stderr,
+  checks the kill switch again, checks both folders again, and takes an
+  `flock` on `/var/lib/lumen/guard/supervisor.pid`, a file of root's that
+  no one else can read or write, which also holds its pid; while another
+  supervisor holds it, it does nothing. A folder that fails, or a lock it
+  can't trust, stops it with "nothing done" on the door's stderr only: it
+  can't then tell whether another supervisor owns the log, so it leaves the
+  log alone. It logs to
+  `/var/lib/lumen/log/lumen-guard.log`, Guard's own lines with its own,
+  keeping the run before as `lumen-guard.log.1`; never to `/tmp`, which the
+  app jails share. When the log folder is a link, or writable or owned by
+  anyone but root, it says why on the door's stderr, starts Guard all the
+  same, unlogged, and `tools/guard.sh status` says "no log". It does
+  nothing while a Guard named by the pid file already runs (a process of
+  root's with Guard's command line: an old hook's, or one whose supervisor
+  died), and says "Guard runs with no supervisor; tools/guard.sh remove or
+  guard-undo.sh first"; it never takes down a Guard it did not start. It
+  runs the binary only if that is a plain file of root's that no one else
+  can write. It finds the upstream (connman's newest `Nameservers=` line in
+  `/var/lib/connman/*/settings`, else an IPv4 address the owner wrote to
+  `/var/lib/lumen/guard/upstream`, read only if that is a plain file of
+  root's, with one link, that no one else can write; never loopback). It
+  starts Guard as its child, then orders their OOM score adjustments so
+  that short of memory the kernel ends Guard, which the supervisor fails
+  open for, first: from the score both inherited, it lowers its own to -900
+  unless it is lower already, and raises Guard's to 0 if it inherited less,
+  and logs all three. It keeps Guard's
+  pid in `/var/lib/lumen/guard/lumen-guard.pid`, and waits up to about five
+  minutes for Guard to answer a lookup of its own (as `lumen-guard --probe
+  127.0.0.2:53` does). Guard sends nothing back when the router is silent,
+  so an answer proves Guard and the router behind it. Then the supervisor:
   1. writes `/var/lib/lumen/guard/resolv.conf`: `nameserver 127.0.0.2`,
      then connman's `nameserver 127.0.0.1` (P11), so a program that kept a
      copy still resolves through connman once nothing answers on 127.0.0.2.
@@ -406,39 +435,98 @@ plan is under "G2 on the TV".
   2. bind-mounts that file over `/var/lib/misc/resolv.conf`;
   3. checks that `/etc/resolv.conf` now names 127.0.0.2, makes the mount
      read-only if the kernel lets it (so connman's in-place rewrite of its
-     file fails instead of landing in Guard's), and checks that
-     `lumen-guard --probe 127.0.0.2:53 --name us.lgtvsdp.com` answers;
-  4. adds the two rules.
-- **Fails open:** if any of those steps fails, the hook unmounts every copy
-  of the mount, removes the rules and stops Guard, in that order, so
-  lookups go through connman to the router as before. Once the steps pass,
-  the shell stays as Guard's watchdog:
+     file fails instead of landing in Guard's), and checks that Guard
+     answers for `us.lgtvsdp.com`;
+  4. adds the two rules (it runs `iptables` by its real path under the
+     name `iptables`, found in the system's folders and run only if it and
+     its folder are root's and writable by no one else, with a clean
+     environment and 5 s to finish; a listing or an add that fails is tried
+     once more a second later, and when the earlier rules can't be listed
+     none is added; the mount, over a plain file of root's checked just
+     before, and the unmount, which follows no link, are system calls).
+- **Fails open:** if any of those steps fails, the supervisor unmounts
+  every copy of the mount, removes the rules and stops Guard (SIGTERM, so it
+  writes its status, then SIGKILL after 5 s), in that order, so lookups go
+  through connman to the router as before, and logs why and how each step
+  went (`resolv.conf is connman's` or `FAILED to unmount …`, then `no nat
+  rules` or `FAILED to remove a nat rule`). Once the steps
+  pass, it stays as Guard's watchdog:
   - every 5 s it checks that Guard is alive, the kill switch is absent, the
     mount is still there and `/etc/resolv.conf` still names 127.0.0.2,
     rewriting Guard's file if connman wrote its own over it;
   - every 60 s it asks Guard for `heartbeat.lumen.invalid` (2 s at most):
     the router answers NXDOMAIN, an answer all the same.
   It fails open the same way, and logs why, when Guard exits, when the kill
-  switch appears, when the mount is gone, or when three heartbeats in a row
-  get no answer. Guard
-  isn't restarted. A reboot clears the mount and the rules anyway (P3).
-  That is how the hook keeps safety rules 4 and 5: the start-up is
+  switch appears, when the mount is gone, when three heartbeats in a row
+  get no answer, or when the supervisor gets SIGTERM (then it exits; a
+  SIGTERM before Guard starts, or while it waits for Guard's answer, ends
+  the start-up with nothing in place). A panic, which the release build
+  turns into an abort, runs a hook that does the same, best effort, with
+  the same retries (a pause after a failed unmount, a listing tried again a
+  second later, a rule deleted by its number when its spec is refused): the
+  unmount, the rules out, SIGTERM to Guard. Guard isn't restarted. A
+  reboot clears the mount and the rules anyway (P3).
+  That is how the supervisor keeps safety rules 4 and 5: the start-up is
   time-boxed, and the watchdog afterwards only sleeps, reads `/proc` and
   probes, and it acts on the kill switch within 5 s rather than at the
   next boot.
-- **By hand first** (rule 3): `tools/guard.sh push` puts the binary, the
-  rules and an inert copy of the hook in `/var/lib/lumen/guard/`.
-  `tools/tv.sh script profiles/privacy/guard-apply.sh` runs that copy and
-  reports how the start went, with `/etc/resolv.conf` and the mount.
-  `guard-undo.sh` (or a reboot) unmounts, removes the rules and stops Guard,
-  then prints connman's file. After that, `tools/guard.sh install` adds the
-  hook and `remove` takes it away. `tools/uninstall-all.sh` runs
-  `guard-undo.sh` before it deletes `/var/lib/lumen`.
-- **Small surface:** about 3,500 lines of Rust besides its tests, doc
-  comments included (G1 was about 1,400, G2 about 2,500): `std`, and the
-  `libc` crate in one module (`sys.rs`: the DSCP mark, `poll`, SIGTERM, the
-  local date, the effective uid and the `getauxval` shim), with `unsafe`
-  denied everywhere else; for G3, rustls (with ring, rustls-webpki,
+- **The supervisor** replaced the hook's shell in M7 so that the steps
+  above are tested where they are written: `cargo test` runs them against
+  a fake TV (`src/supervise/tests.rs`: the start-up's order and its
+  time-box, each reason to fail open and the order it undoes things in,
+  connman's rewrite repaired, a second supervisor refused, SIGTERM at each
+  stage, iptables tried again), the file side against real files (the
+  upstream, the log's rotation and unsafe folders, the lock, the binary's
+  and the mount target's checks), and the real `lumen-guard supervise`, as
+  root, with every path under a folder of its own (`--root`;
+  `tests/supervise.rs`: a refused mount fails open and the run writes only
+  its own files, SIGTERM fails open and Guard is waited for, a second
+  supervisor leaves the first one's log alone, and, where `unshare -m`
+  works, the real bind mount and its read-only remount; the build
+  container has no CAP_SYS_ADMIN, so `make check` skips that one). What it keeps
+  from the hook, unchanged: the status file, the pid file and what it
+  names, the log's path and its `.1`, the nat rules word for word, the
+  mount and its read-only remount, and the wording of the messages
+  `tools/guard.sh` and `guard-apply.sh` look for. What differs, on purpose:
+  its lines start `[unix] lumen-guard supervise:` (the hook's, its date and
+  `lumen-guard:`); the upstream must be an IPv4 address, strictly parsed;
+  the log is 0600 in a 0700 folder; Guard's `resolv.conf` is rewritten
+  0644 whatever its mode was; a Guard sent SIGKILL is waited for 5 s at
+  most; when `iptables -t nat -S` fails, removing the rules counts as
+  failed (the hook took it for "no rules") and no rule is added; a failed
+  listing or add is tried once more; the fail-open line names how the
+  unmount and the rules each went (the hook's could say "no nat rules;
+  FAILED to remove a nat rule"); and a Guard with no supervisor is left
+  alone, with a line that says what takes it down.
+- **By hand first** (rule 3): `tools/guard.sh push` first checks, and
+  only checks, that `/var/lib/lumen` and `/var/lib/lumen/guard` are root's,
+  writable by no one else and not links, and pushes nothing when they are
+  not (the door would start nothing); then it puts the binary, the rules
+  and an inert copy of the door in `/var/lib/lumen/guard/` (made 0755 if it
+  isn't there yet).
+  `tools/tv.sh script profiles/privacy/guard-apply.sh` runs that copy, only
+  if it and both folders pass the door's own checks, and follows the
+  supervisor's log until the start-up ends, then reports how it went, with
+  `/etc/resolv.conf` and the mount. With a supervisor already running it
+  starts nothing and says whether that one has Guard in place (the mount
+  and both rules) or is still starting; beside a Guard with no supervisor it starts
+  nothing and says to take that one down first. `tools/guard.sh status`
+  says the same. All three count a pid only when it is a process of
+  root's with the expected command line. `guard-undo.sh` (or a reboot)
+  sends a running supervisor SIGTERM and waits for it to fail open, then
+  does the same steps itself, so it also undoes a Guard with no supervisor
+  (an old hook's): unmounts, removes the rules and stops Guard, then prints
+  connman's file. After that, `tools/guard.sh install` adds the door and
+  `remove` takes it away. `tools/uninstall-all.sh` runs `guard-undo.sh`
+  before it deletes `/var/lib/lumen`.
+- **Small surface:** about 5,400 lines of Rust besides its tests, doc
+  comments included (G1 was about 1,400, G2 about 2,500, G3 about 3,500;
+  the supervisor is about 1,600 of them): `std`, and the `libc` crate in
+  one module (`sys.rs`: the DSCP mark, `poll`, signals, the local date, the
+  effective uid, the `getauxval` shim, and for the supervisor the bind
+  mount, its read-only remount, the unmount, the redirect of its output
+  and the closing of inherited descriptors), with `unsafe` denied
+  everywhere else; for G3, rustls (with ring, rustls-webpki,
   rustls-pki-types, untrusted, subtle, zeroize, getrandom, once_cell and
   cfg-if under it) and webpki-roots in one module (`dot.rs`), no async
   runtime. rustls and ring are the same versions and features as
@@ -472,7 +560,7 @@ plan is under "G2 on the TV".
 | Encrypted upstream | no | no | yes (G3), with a logged fallback |
 | Counts for the shell | no | by parsing logs | yes |
 | Reads `allowlist.txt` as it is | through a converter | through a converter | yes |
-| New code running as root | none | none, but another C parser of network input | about 3,500 lines of Rust, and rustls with ring |
+| New code running as root | none | none, but another C parser of network input | about 4,800 lines of Rust, and rustls with ring |
 
 ### G2 on the TV
 
@@ -592,6 +680,18 @@ panel), and the family's switch is tier C.
     its end (`upstream tls again after N s …`) once LG's time server has
     answered; Netflix, YouTube, Plex and casting work. Undo: `tools/guard.sh
     tls off`.
+
+### The supervisor on the TV
+
+Since M7 (2026-12), where G2's and G3's steps say "the hook", read the door
+and the supervisor it starts: `tools/guard.sh push` stages the door,
+`install` puts it in `init.d`, `guard-apply.sh` runs the staged door, and
+`guard-undo.sh` asks a running supervisor to fail open before it does the
+steps itself. `tools/guard.sh status` adds a `Supervisor:` line and the
+supervisor's last log line. The supervisor's own trial (a push, a by-hand
+run, the kill switch, a killed Guard and connman's rewrite as drills, the
+swap from the old hook with a backup and its undo, then a boot) is in its
+pull request; nothing of it has run on the TV yet.
 
 ## Stages
 

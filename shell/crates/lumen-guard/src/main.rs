@@ -11,12 +11,16 @@
 //! (upstream.rs, dot.rs).
 //!
 //! Five threads: UDP (with the status file and the owner's files) on the main
-//! thread, TCP on another, and three TLS workers. The boot hook (profiles/privacy/lumen-guard) starts
-//! it, points the TV's resolver and a nat rule at it once it answers, and puts
-//! them back when it exits.
+//! thread, TCP on another, and three TLS workers. Its supervisor, the same
+//! binary as `lumen-guard supervise` (supervise/), which the boot hook
+//! (profiles/privacy/lumen-guard) starts, starts it as a child, points the
+//! TV's resolver and two nat rules at it once it answers, and puts them back
+//! when it exits.
 
-// Only `sys` may use `unsafe`; `forbid` can't be lifted for one module, so the
-// rest of the crate is held to it with `deny`.
+// Only `sys` may use `unsafe` (and `close_inherited_fds` below, the one call
+// to an `unsafe fn` of sys's, whose contract only `main` can keep); `forbid`
+// can't be lifted for one module, so the rest of the crate is held to it with
+// `deny`.
 #![deny(unsafe_code)]
 
 mod args;
@@ -26,6 +30,7 @@ mod guard;
 mod lookups;
 mod rules;
 mod status;
+mod supervise;
 #[allow(unsafe_code)]
 mod sys;
 mod tcp;
@@ -54,6 +59,10 @@ fn main() -> ExitCode {
     match args::parse(&argv) {
         Ok(Command::Run(config)) => run(*config),
         Ok(Command::Probe { addr, name }) => probe(addr, &name),
+        Ok(Command::Supervise { root }) => {
+            close_inherited_fds();
+            supervise::main(&root)
+        }
         Ok(Command::Help) => {
             print!("{}", args::USAGE);
             ExitCode::SUCCESS
@@ -63,6 +72,16 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What the supervisor's caller left open past stderr, closed before the
+/// supervisor opens anything (sys::close_inherited_fds).
+#[allow(unsafe_code)]
+fn close_inherited_fds() {
+    // SAFETY: called from `main` right after the arguments are parsed, which
+    // opens nothing, on the only thread: no File or socket in this process
+    // owns a descriptor above stderr yet.
+    unsafe { sys::close_inherited_fds() }
 }
 
 fn run(config: Config) -> ExitCode {
@@ -113,8 +132,8 @@ fn run(config: Config) -> ExitCode {
     say!("mode {}", guard.mode().word());
     guard.route();
 
-    // Either loop failing ends both, so the hook removes the nat rule. The
-    // TLS workers end when either does.
+    // Either loop failing ends both, so the supervisor fails open. The TLS
+    // workers end when either does.
     let result = thread::scope(|scope| {
         for i in 0..dot::WORKERS {
             thread::Builder::new()
@@ -195,6 +214,8 @@ fn ask(addr: SocketAddrV4, name: &str) -> io::Result<bool> {
                 return Ok(n >= wire::HEADER);
             }
             Ok(_) => {}
+            // A signal (the supervisor's SIGTERM) only wakes the wait.
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Ok(false);
             }

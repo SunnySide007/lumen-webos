@@ -69,8 +69,8 @@ class Day:
         self.names, self.refused = {}, 0
 
 
-# The boot hook's own probes (profiles/privacy/lumen-guard: the watchdog's
-# heartbeat once a minute) end in this; they are Guard's, not the TV's.
+# Lumen's own probes (`lumen-guard supervise`, which the boot hook starts:
+# its heartbeat once a minute) end in this; they are Guard's, not the TV's.
 PROBE_SUFFIX = '.lumen.invalid'
 REFUSED = ('block', 'would-block')
 # A log file as Guard names it in a pull folder.

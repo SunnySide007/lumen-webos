@@ -37,7 +37,7 @@ pub const IMPORTED: &str = "imported";
 
 /// Names Guard never blocks, whatever the files say: the store, DRM and the
 /// paid apps that `tools/store-safe-check.sh` asks for on the TV, and the
-/// boot hook's heartbeat, which has to reach the upstream to prove it. Rules
+/// supervisor's heartbeat, which has to reach the upstream to prove it. Rules
 /// that would block one are refused: Guard keeps to logging, or keeps the
 /// owner's previous file.
 pub const MUST_RESOLVE: &[&str] = &[
