@@ -28,13 +28,12 @@ which.
 
 * **Installed:** a433623 (the pointer and the smooth fade back in front;
   main has the same shell code), as the Home and the bench's last good.
-  The builds before it are kept in `tools/out/bench/last-good-57c4831/`
-  and `last-good-f5419d9/`.
+  The builds before it (57c4831, f5419d9) and the old home (3a89955) were
+  kept in `tools/out/` on the old PC, and went with it; git has their
+  commits.
   A Home press shows the shell
   lumend keeps hidden, on the Wayland path; a launch by a tool or after a
   bench is on SDL until the shell next closes.
-  The old home, 3a89955, is kept in
-  `tools/out/archive/tv-check-20261031T184850Z/restore/`.
 * **Hooks** in `/var/lib/webosbrew/init.d`: `lumen-guard` (G3) and `lumend`
   (the door). `lumen-privacy` and `lumen-home` are retired to
   `/var/lib/lumen/lumend/retired/`; `tools/lumend.sh door remove` puts
@@ -45,6 +44,40 @@ which.
   `tools/remote.sh config keys=none` hides the pad). `lumen-remote` and the
   phone page are copied but not running, with no 8443 rule.
 * **Not on it:** a running `lumen-remote`; Guard blocking; TLS.
+
+## The PC (2026-12-04)
+
+The PC that built everything above died on 2026-12-03, and a new one,
+Argon, took over the same day. The TV takes Argon's key since 23:30 PT:
+the owner turned Telnet on in Homebrew Channel, `tools/handoff.sh rekey`
+added the key, and Telnet is off again ([setup.md, section
+6](setup.md#6-another-pc-or-one-that-died)). Lost with the old PC: `.env`,
+Guard's owner rules, the backups, the bench's last good builds, the old
+home's restore archive, and Lumen Remote's key, CA and Windows app. The TV
+holds the owner rules (`tools/guard.sh owner pull`) and the installed build
+(`tools/bench.sh last-good a433623`); the rest is made again. The dead
+PC's two keys still open the TV until they are retired: its root key
+(`lumen-tv`) with `tools/handoff.sh forget`, and Lumen Remote's
+forced-command key (`lumen-remote`) with `tools/remote.sh remove`, which
+takes `lumen-ctl` with it until M8 puts it back. From now on
+`tools/handoff.sh export` keeps what lives outside git in one encrypted
+file, and the build runs as [build.md](build.md) says.
+
+## The plan of 2026-12-03
+
+The owner approved milestones M0 to M9 on 2026-12-03: this PC set up (M0),
+CI on `main` with the TV build kept (M1), the hand-off kit (M2), Guard's
+decision (M3), Wayland for every launch and a faster boot (M4), icons and
+the Privacy read through `lumend` (M5), retiring what `lumend` replaced
+(M6), Guard's hook in Rust (M7), the pointer on the TV (M8), and new TV
+work in Rust (M9).
+
+| Milestone | State |
+|---|---|
+| M0. This PC | **Done** (2026-12-03): Docker, PowerShell 7, Python 3.13, its own TV key |
+| M1. CI and tests | **Done** (6aad5a4, 2026-12-04): CI on every pull request and on `main`, each `main` build's IPK and TV binaries kept as an artifact (`lumen-tv-<commit>`, 90 days); the container on Ubuntu 26.04, with the test fixtures that broke on it fixed |
+| M2. Hand-off kit | In review: `tools/handoff.sh` (check, add, rekey, keys, forget, export, import), setup.md section 6, and how the build runs ([build.md](build.md)) |
+| M3 to M9 | To do |
 
 ## Next
 
