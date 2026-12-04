@@ -843,6 +843,11 @@ impl Daemon {
                     return;
                 }
                 if let Some(bus) = self.bus.clone() {
+                    // The retry asks SAM first: the shell may run after all.
+                    if !restart && let Some(line) = self.keeper.skip_retry(bus.as_ref()) {
+                        self.note("shell", line);
+                        return;
+                    }
                     let mut line = self.keeper.launch(bus.as_ref(), now, restart);
                     // No event follows a boot start SAM refused: once more.
                     if !restart && let Some(wait) = self.keeper.boot_retry() {
@@ -1257,10 +1262,13 @@ mod tests {
         assert_eq!(r.bus.uris(), [bus::RUNNING, bus::FOREGROUND, bus::LAUNCH]);
     }
 
+    fn refused() -> Value {
+        json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"})
+    }
+
     #[test]
     fn a_refused_boot_start_is_tried_once_more_30_s_later() {
-        let refused =
-            json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"});
+        let refused = refused();
         let mut r = rig("boot-retry", &[HDMI], HDMI);
         r.bus.reply(bus::LAUNCH, Ok(refused.clone()));
         r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
@@ -1269,15 +1277,33 @@ mod tests {
         assert_eq!(r.fire(), Some(Timer::ShellBoot));
         assert_eq!(r.launches(), 1);
         let line = r.last_shell();
-        assert!(line.starts_with("shell: FAILED to start: "), "{line}");
-        assert!(line.ends_with("; trying once more in 30 s"), "{line}");
+        assert_eq!(
+            line,
+            "shell: FAILED to start: Failed to launch -101; trying once more in 30 s"
+        );
         let due = r.boot_timers();
         assert_eq!(due.len(), 1);
         assert!(due[0] >= before + BOOT_RETRY);
+        // The first app's event in the wait spends nothing: the retry keeps
+        // its 30 s.
+        r.life(HDMI, "foreground");
+        assert_eq!(r.boot_timers(), due);
+        assert_eq!(r.launches(), 1);
+        // Due: SAM's list first (the shell is not in it), then the launch.
         assert_eq!(r.fire(), Some(Timer::ShellBoot));
         assert_eq!(r.launches(), 2);
         assert_eq!(r.last_shell(), "shell: started after boot, hidden");
         assert!(r.d.timers.is_empty());
+        assert_eq!(
+            r.bus.uris(),
+            [
+                bus::RUNNING,
+                bus::FOREGROUND,
+                bus::LAUNCH,
+                bus::RUNNING,
+                bus::LAUNCH
+            ]
+        );
 
         // Refused twice: the retry was the last.
         let mut r = rig("boot-retry-twice", &[HDMI], HDMI);
@@ -1293,5 +1319,48 @@ mod tests {
         r.life(HDMI, "foreground");
         assert!(r.d.timers.is_empty());
         assert_eq!(r.launches(), 2);
+    }
+
+    #[test]
+    fn a_boot_start_with_no_answer_is_not_tried_again() {
+        // SAM answered too late but started the shell hidden, and its life
+        // events are not coming (a subscription that failed, or the gap
+        // before a resubscribe): a second launch would show the shell over
+        // the input in front. So nothing launches it again.
+        let mut r = rig("boot-timeout", &[HDMI], HDMI);
+        r.bus
+            .reply(bus::LAUNCH, Err("no reply in 5000 ms".to_owned()));
+        r.d.bus_up();
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(
+            r.last_shell(),
+            "shell: FAILED to start: no reply in 5000 ms; not tried again, as it may run"
+        );
+        assert!(r.d.timers.is_empty());
+        r.life(HDMI, "foreground");
+        r.life("netflix", "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 1);
+    }
+
+    #[test]
+    fn a_shell_that_started_in_the_retrys_wait_is_not_launched_again() {
+        let mut r = rig("boot-retry-runs", &[HDMI], HDMI);
+        // SAM's list at bus up, then once the retry is due.
+        r.bus.reply(
+            bus::RUNNING,
+            Ok(json!({"returnValue": true, "running": [{"id": HDMI}, {"id": APP_ID}]})),
+        );
+        r.bus.reply(bus::LAUNCH, Ok(refused()));
+        r.d.bus_up();
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.launches(), 1);
+        assert_eq!(r.last_shell(), "shell: runs after all; not started again");
+        assert!(r.d.timers.is_empty());
+        assert!(r.d.keeper.running());
+        r.life("netflix", "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 1);
     }
 }

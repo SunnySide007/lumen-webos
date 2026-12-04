@@ -15,8 +15,11 @@
 //! shell is never launched again, since a second launch is a relaunch,
 //! which shows a hidden shell; a tool's hold is checked when the start is
 //! due (daemon.rs); and the start is hidden, so the app or input in front,
-//! a person's or boot's, keeps the screen. A boot start SAM refuses is
-//! tried once more, `BOOT_RETRY` later: no event follows a refused launch.
+//! a person's or boot's, keeps the screen. A boot start SAM itself refuses
+//! (`returnValue` false) is tried once more, `BOOT_RETRY` later, since no
+//! event follows a refused launch; the retry asks SAM's running list first,
+//! and the first app's `foreground` does not bring it sooner. A start with
+//! no answer is never tried again: SAM may have started the shell.
 //! The log names no app in front, only what kind it is (`kind`), as
 //! daemon.rs logs SAM's events for Lumen and LG's Home alone.
 //!
@@ -102,10 +105,12 @@ pub struct Keeper {
     leaving: Option<Instant>,
     restarts: VecDeque<Instant>,
     pub gave_up: bool,
-    /// SAM refused the last boot start.
+    /// SAM itself refused the last boot start (`returnValue` false).
     refused: bool,
     /// The boot start's one retry is spent.
     retried: bool,
+    /// The retry is armed and has not launched yet.
+    retry_due: bool,
 }
 
 impl Keeper {
@@ -162,13 +167,15 @@ impl Keeper {
         self.started = true;
         self.running = true;
         self.awaited = false;
+        self.retry_due = false;
         Boot::Running
     }
 
     pub fn on_event(&mut self, e: &LifeEvent, now: Instant) -> Ask {
         if e.app != APP_ID {
             let first_app = e.event == "foreground" && e.app != LG_HOME;
-            if !self.started && first_app {
+            // An armed retry keeps its wait: the first app does not spend it.
+            if !self.started && !self.retry_due && first_app {
                 return Ask::BootLaunch;
             }
             return Ask::Nothing;
@@ -239,33 +246,64 @@ impl Keeper {
         } else {
             "started after boot"
         };
-        match bus::checked(bus, uri, &payload) {
-            Ok(_) => {
+        self.refused = false;
+        match bus.call(uri, &payload) {
+            Ok(reply) if bus::ok(&reply) => {
                 // Before SAM's own event says so: a second launch in the
                 // meantime would be a relaunch, which shows a hidden shell.
                 self.running = true;
                 self.awaited = true;
-                self.refused = false;
                 format!("shell: {what}, hidden")
             }
-            Err(e) => {
+            // SAM's own refusal: the shell did not start.
+            Ok(reply) => {
                 self.refused = !restart;
-                format!("shell: FAILED to start: {e}")
+                format!("shell: FAILED to start: {}", bus::refusal(&reply))
             }
+            // No answer (a timeout, the bus thread gone): SAM may have
+            // started it all the same, its events lost, and a second launch
+            // would show it. Never tried again.
+            Err(e) if restart => format!("shell: FAILED to start: {e}"),
+            Err(e) => format!("shell: FAILED to start: {e}; not tried again, as it may run"),
         }
     }
 
-    /// After a boot start SAM refused, the wait before its one retry, with
-    /// the start unmade, so the retry's timer launches and the first app's
-    /// `foreground` may bring it sooner. Nothing after any other launch, or
-    /// once the retry is spent.
+    /// After a boot start SAM itself refused, the wait before its one
+    /// retry. The start is unmade, so the retry's timer launches; the first
+    /// app's `foreground` leaves it to that timer. Nothing after any other
+    /// launch, a launch with no answer, or once the retry is spent.
     pub fn boot_retry(&mut self) -> Option<Duration> {
         if !std::mem::take(&mut self.refused) || self.retried {
             return None;
         }
         self.retried = true;
+        self.retry_due = true;
         self.started = false;
         Some(BOOT_RETRY)
+    }
+
+    /// Before the retry's launch, as at bus up: SAM's running list, since
+    /// the shell may have started after all and a second launch would show
+    /// it. A line, and no launch, when the list has the shell (counted as
+    /// running from now on) or SAM does not answer; nothing when the launch
+    /// may go ahead or this is no retry.
+    pub fn skip_retry(&mut self, bus: &dyn Bus) -> Option<String> {
+        if !std::mem::take(&mut self.retry_due) {
+            return None;
+        }
+        match bus::running(bus) {
+            Ok(list) if list.iter().any(|r| r.id == APP_ID) => {
+                self.seen_running();
+                Some("shell: runs after all; not started again".to_owned())
+            }
+            Ok(_) => None,
+            Err(e) => {
+                self.started = true;
+                Some(format!(
+                    "shell: SAM's running list: {e}; not tried again, as it may run"
+                ))
+            }
+        }
     }
 }
 
@@ -556,27 +594,35 @@ mod tests {
         }
     }
 
+    /// SAM's own refusal of a launch.
+    fn refused() -> serde_json::Value {
+        json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"})
+    }
+
     #[test]
-    fn a_refused_boot_start_is_tried_once_more() {
-        let refused =
-            json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"});
+    fn a_boot_start_sam_refuses_is_tried_once_more() {
         let now = Instant::now();
         let mut k = Keeper::default();
-        let bus = FakeBus::default();
-        bus.reply(bus::LAUNCH, Ok(refused.clone()));
-        bus.reply(bus::LAUNCH, Ok(refused.clone()));
+        let bus = sam(&[HDMI], json!({"returnValue": true, "appId": HDMI}));
+        bus.reply(bus::LAUNCH, Ok(refused()));
+        bus.reply(bus::LAUNCH, Ok(refused()));
         bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
-        assert!(
-            k.launch(&bus, now, false)
-                .starts_with("shell: FAILED to start: ")
+        assert_eq!(
+            k.launch(&bus, now, false),
+            "shell: FAILED to start: Failed to launch -101"
         );
         assert!(!k.running());
         // No event follows a refused launch, so the keeper asks for a retry,
-        // and the start is unmade: the first app's event may bring it sooner.
+        // and the start is unmade for the retry's timer.
         assert_eq!(k.boot_retry(), Some(BOOT_RETRY));
         assert!(!k.started);
-        assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::BootLaunch);
         assert_eq!(k.boot_retry(), None, "asked once per refusal");
+        // The first app's event leaves the retry its wait.
+        assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::Nothing);
+        // Due, the retry asks SAM first; the shell is not listed, so it goes.
+        assert_eq!(k.skip_retry(&bus), None);
+        assert_eq!(k.skip_retry(&bus), None, "asked once");
+        assert_eq!(bus.calls_to(bus::RUNNING).len(), 1);
         // Refused again: no second retry.
         assert!(k.launch(&bus, now, false).starts_with("shell: FAILED"));
         assert_eq!(k.boot_retry(), None);
@@ -591,10 +637,57 @@ mod tests {
         );
         assert_eq!(k.boot_retry(), None);
         let bus = FakeBus::default();
-        bus.reply(bus::LAUNCH, Ok(refused));
+        bus.reply(bus::LAUNCH, Ok(refused()));
         let mut k = Keeper::default();
         assert!(k.launch(&bus, now, true).starts_with("shell: FAILED"));
         assert_eq!(k.boot_retry(), None);
+    }
+
+    #[test]
+    fn a_boot_start_with_no_answer_is_never_tried_again() {
+        // A timeout or a lost bus thread: SAM may have started it hidden.
+        let now = Instant::now();
+        for answer in ["no reply in 5000 ms", "the bus thread is gone"] {
+            let bus = FakeBus::default();
+            bus.reply(bus::LAUNCH, Err(answer.to_owned()));
+            let mut k = Keeper::default();
+            assert_eq!(
+                k.launch(&bus, now, false),
+                format!("shell: FAILED to start: {answer}; not tried again, as it may run")
+            );
+            assert_eq!(k.boot_retry(), None);
+            assert!(k.started);
+            assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_retry_finds_the_shell_running_or_sam_silent_and_launches_nothing() {
+        let now = Instant::now();
+        // The shell started in the retry's wait, its events lost.
+        let mut k = Keeper::default();
+        let bus = sam(&[HDMI, APP_ID], json!({"returnValue": true, "appId": HDMI}));
+        bus.reply(bus::LAUNCH, Ok(refused()));
+        k.launch(&bus, now, false);
+        assert_eq!(k.boot_retry(), Some(BOOT_RETRY));
+        assert_eq!(
+            k.skip_retry(&bus).as_deref(),
+            Some("shell: runs after all; not started again")
+        );
+        assert!(k.started && k.running());
+        let mut home = ev(APP_ID, "launch");
+        home.home_key = true;
+        assert_eq!(k.on_event(&home, now), Ask::Relaunched { home_key: true });
+        // SAM does not answer the list: not tried, as it may run.
+        let mut k = Keeper::default();
+        let bus = FakeBus::default();
+        bus.reply(bus::LAUNCH, Ok(refused()));
+        k.launch(&bus, now, false);
+        assert_eq!(k.boot_retry(), Some(BOOT_RETRY));
+        let line = k.skip_retry(&bus).unwrap();
+        assert!(line.starts_with("shell: SAM's running list: "), "{line}");
+        assert!(k.started);
+        assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::Nothing);
     }
 
     #[test]
