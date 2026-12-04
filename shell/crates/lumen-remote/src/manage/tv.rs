@@ -356,6 +356,19 @@ mod tests {
     }
 
     #[test]
+    fn folders_and_programs_only_root_can_change_pass() {
+        assert!(chain_ok(Path::new("/")));
+        assert!(chain_ok(Path::new("/usr/bin")));
+        let sh = find("sh").unwrap();
+        assert_eq!(sh.file_name(), Some("sh".as_ref()));
+        assert!(
+            SEARCH.iter().any(|d| sh.parent() == Some(Path::new(d))),
+            "{}",
+            sh.display()
+        );
+    }
+
+    #[test]
     fn the_remote_folder_must_be_roots_alone_all_the_way_down() {
         let mut tv = Tv::default();
         assert!(tv.root_only("/"));
@@ -412,6 +425,33 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(!tv.spawned_running());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What `spawn` starts is found again as `stop` and web-stop.sh find a
+    /// server: by `/proc/PID/cmdline`, its first argument the program.
+    #[test]
+    fn what_it_starts_is_found_by_its_command_line() {
+        let dir = std::env::temp_dir().join(format!("lumen-remote-cmdline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut tv = Tv {
+            out: dir.join("lumen-remote.out"),
+            ..Tv::default()
+        };
+        let pid = tv.spawn("/bin/sleep", &["30".to_owned()]).unwrap();
+        let found = tv.processes().into_iter().find(|p| p.pid == pid);
+        let script = format!("tr '\\0' ' ' </proc/{pid}/cmdline | grep -q '^/bin/sleep '");
+        let shell = run(Path::new("/bin/sh"), &["-c", &script], RUN_TIMEOUT);
+        tv.signal(pid, true).unwrap();
+        let found = found.expect("the child in /proc");
+        assert_eq!(found.cmdline, ["/bin/sleep", "30"]);
+        assert_eq!(found.uid, Some(sys::euid()));
+        assert!(shell.unwrap().success, "web-stop.sh's pattern misses it");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tv.spawned_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
