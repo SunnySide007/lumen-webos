@@ -44,12 +44,72 @@ fn leading_address(text: &str) -> &str {
     &text[..end]
 }
 
+/// Root's, and writable by no one else.
+pub fn roots_alone(meta: &fs::Metadata, root: u32) -> bool {
+    meta.uid() == root && meta.mode() & 0o022 == 0
+}
+
+/// The program root runs as the forwarder: a plain file (not a link),
+/// executable, `root`'s and writable by no one else.
+pub fn program_ok(path: &Path, root: u32) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0 && roots_alone(&m, root))
+}
+
+/// What a bind mount may cover: a plain file of `root`'s, not a link, so
+/// the mount lands on connman's file and nowhere a link would send it.
+pub fn mount_target_ok(path: &Path, root: u32) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.uid() == root => Ok(()),
+        Ok(m) => Err(format!(
+            "{} is not a plain file of root's ({}, uid {})",
+            path.display(),
+            mode_string(m.mode()),
+            m.uid()
+        )),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The owner's file, read only as Guard reads the owner's other files: never
+/// through a link, a plain file with one name, `root`'s and writable by no
+/// one else. `None` when there is no file; the error says why one is refused.
+fn read_owner_file(path: &Path, root: u32) -> Result<Option<String>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.nlink() != 1 || !roots_alone(&meta, root) {
+        return Err(format!(
+            "{} is not a plain file only root can write ({}, uid {}), so it is not read",
+            path.display(),
+            mode_string(meta.mode()),
+            meta.uid()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_READ)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// The resolver connman forwards to: the newest `Nameservers=` line among its
 /// saved services (`connman`/*/settings, a file counting only if one of its
 /// lines starts `Nameservers=` and a digit; a tie in seconds keeps the first
 /// by name), else the address on the first line of the owner's `upstream`
-/// file. The text as found, maybe empty; [`valid_upstream`] judges it.
-pub fn upstream(connman: &Path, owner_file: &Path) -> String {
+/// file, read only if it is `root`'s alone. The text as found, maybe empty;
+/// [`valid_upstream`] judges it. The error says why the owner's file was
+/// refused.
+pub fn upstream(connman: &Path, owner_file: &Path, root: u32) -> Result<String, String> {
     let mut services: Vec<PathBuf> = fs::read_dir(connman)
         .map(|dir| {
             dir.flatten()
@@ -76,19 +136,18 @@ pub fn upstream(connman: &Path, owner_file: &Path) -> String {
         }
     }
     if let Some((_, text)) = best {
-        return text
+        return Ok(text
             .split('\n')
             .find_map(|line| line.strip_prefix("Nameservers="))
             .map(|rest| leading_address(rest).to_owned())
-            .unwrap_or_default();
+            .unwrap_or_default());
     }
-    read_capped(owner_file, MAX_READ)
-        .ok()
+    Ok(read_owner_file(owner_file, root)?
         .and_then(|text| {
             let first = text.split('\n').next()?;
             Some(leading_address(first.trim_start_matches(is_space)).to_owned())
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// The upstream as Guard may use it: digits and dots only, an IPv4 address,
@@ -148,8 +207,9 @@ pub fn folder_ok(dir: &Path, root: u32) -> Result<(), String> {
 /// root's alone, 0700) under `lumen`, once both folders pass `folder_ok`.
 /// The last run's log moves to `log.1` first, which keeps one earlier run.
 /// Root writes nothing into /tmp, which every app's jail shares. The error
-/// says why there is no log; the supervisor then runs unlogged, as the hook
-/// did.
+/// says why there is no log. The supervisor has checked `lumen` before (it
+/// starts nothing without it), so only an unsafe `log_dir` leaves it running
+/// unlogged, as the hook did.
 pub fn open_log(lumen: &Path, log_dir: &Path, log: &Path, root: u32) -> Result<File, String> {
     // As `mkdir -p`: a failure shows in the check that follows.
     let _ = fs::create_dir_all(lumen);
@@ -238,15 +298,19 @@ pub fn rewrite(mut file: &File, text: &str) -> io::Result<()> {
 
 /// The hook's `running`: the pid in `pid_file`, if it names a running Guard
 /// on `listen`. The file outlives a reboot, so its pid may belong to
-/// anything by now; only a command line naming `lumen-guard --listen` on
-/// that address counts.
-pub fn guard_running(pid_file: &Path, listen: &str) -> Option<u32> {
+/// anything by now: only a process of `root`'s whose command line names
+/// `lumen-guard --listen` on that address counts. An app can take a stale
+/// pid and copy the command line, but it can't run as root.
+pub fn guard_running(pid_file: &Path, listen: &str, root: u32) -> Option<u32> {
     let text = read_capped(pid_file, 32).ok()?;
     let pid = text.trim_end_matches('\n');
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let pid: u32 = pid.parse().ok()?;
+    if fs::metadata(format!("/proc/{pid}")).ok()?.uid() != root {
+        return None;
+    }
     let cmdline = read_capped(Path::new(&format!("/proc/{pid}/cmdline")), 4096).ok()?;
     cmdline
         .replace('\0', " ")
@@ -383,24 +447,79 @@ mod tests {
             0,
         );
         service(&connman, ".hidden", "Nameservers=192.0.2.66;\n", 0);
-        assert_eq!(upstream(&connman, &s.path("upstream")), "192.0.2.1");
+        assert_eq!(
+            upstream(&connman, &s.path("upstream"), me()).unwrap(),
+            "192.0.2.1"
+        );
     }
 
     #[test]
     fn without_connmans_nameserver_the_owners_file_says() {
         let s = Scratch::new();
         let connman = s.path("connman");
+        let owner = s.path("upstream");
         service(&connman, "wifi_dhcp_managed_psk", "Nameservers=;\n", 0);
-        fs::write(
-            s.path("upstream"),
-            "  192.0.2.53  # the router\n192.0.2.54\n",
-        )
-        .unwrap();
-        assert_eq!(upstream(&connman, &s.path("upstream")), "192.0.2.53");
-        fs::write(s.path("upstream"), "the router\n").unwrap();
-        assert_eq!(upstream(&connman, &s.path("upstream")), "");
-        fs::remove_file(s.path("upstream")).unwrap();
-        assert_eq!(upstream(&s.path("no-connman"), &s.path("upstream")), "");
+        fs::write(&owner, "  192.0.2.53  # the router\n192.0.2.54\n").unwrap();
+        assert_eq!(upstream(&connman, &owner, me()).unwrap(), "192.0.2.53");
+        fs::write(&owner, "the router\n").unwrap();
+        assert_eq!(upstream(&connman, &owner, me()).unwrap(), "");
+        fs::remove_file(&owner).unwrap();
+        assert_eq!(upstream(&s.path("no-connman"), &owner, me()).unwrap(), "");
+    }
+
+    #[test]
+    fn the_owners_upstream_file_counts_only_when_it_is_roots_alone() {
+        let s = Scratch::new();
+        let connman = s.path("no-connman");
+        let owner = s.path("upstream");
+        fs::write(&owner, "192.0.2.53\n").unwrap();
+        fs::set_permissions(&owner, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(upstream(&connman, &owner, me()).unwrap(), "192.0.2.53");
+        // Someone else's.
+        let err = upstream(&connman, &owner, me() + 1).unwrap_err();
+        assert!(
+            err.contains("not a plain file only root can write"),
+            "{err}"
+        );
+        // Writable by others.
+        fs::set_permissions(&owner, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(upstream(&connman, &owner, me()).is_err());
+        fs::set_permissions(&owner, fs::Permissions::from_mode(0o644)).unwrap();
+        // A second name for it, as a hard link from elsewhere gives.
+        fs::hard_link(&owner, s.path("elsewhere")).unwrap();
+        assert!(upstream(&connman, &owner, me()).is_err());
+        fs::remove_file(s.path("elsewhere")).unwrap();
+        // A link to a file that would do.
+        fs::rename(&owner, s.path("real")).unwrap();
+        symlink(s.path("real"), &owner).unwrap();
+        assert!(upstream(&connman, &owner, me()).is_err());
+        // A folder.
+        fs::remove_file(&owner).unwrap();
+        fs::create_dir(&owner).unwrap();
+        assert!(upstream(&connman, &owner, me()).is_err());
+    }
+
+    #[test]
+    fn root_runs_only_a_program_of_roots_alone_and_mounts_only_over_a_plain_file() {
+        let s = Scratch::new();
+        let bin = s.path("lumen-guard");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(program_ok(&bin, me()));
+        assert!(!program_ok(&bin, me() + 1));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!program_ok(&bin, me()));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!program_ok(&bin, me()));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&bin, s.path("link")).unwrap();
+        assert!(!program_ok(&s.path("link"), me()));
+
+        assert!(mount_target_ok(&bin, me()).is_ok());
+        assert!(mount_target_ok(&bin, me() + 1).is_err());
+        assert!(mount_target_ok(&s.path("link"), me()).is_err());
+        assert!(mount_target_ok(&s.path("missing"), me()).is_err());
+        assert!(mount_target_ok(&s.0, me()).is_err());
     }
 
     #[test]
@@ -502,7 +621,17 @@ mod tests {
         };
         assert_eq!(holder, "4242");
         drop(first);
-        assert!(matches!(take_lock(&path, me()).unwrap(), Lock::Mine(_)));
+        // Free once its holder lets go. A program another test is starting
+        // shares this process's open files until it execs, so allow it a
+        // moment.
+        let freed = (0..100).any(|_| {
+            let mine = matches!(take_lock(&path, me()).unwrap(), Lock::Mine(_));
+            if !mine {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            mine
+        });
+        assert!(freed, "the lock outlived its holder");
     }
 
     #[test]
@@ -521,16 +650,17 @@ mod tests {
     }
 
     #[test]
-    fn a_pid_file_counts_only_when_it_names_a_running_guard() {
+    fn a_pid_file_counts_only_when_it_names_a_running_guard_of_roots() {
         let s = Scratch::new();
         let pid_file = s.path("lumen-guard.pid");
-        assert_eq!(guard_running(&pid_file, "127.0.0.2:53"), None);
+        let listen = "127.0.0.2:53";
+        assert_eq!(guard_running(&pid_file, listen, me()), None);
         // This test's own pid: running, but not Guard.
         fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
-        assert_eq!(guard_running(&pid_file, "127.0.0.2:53"), None);
+        assert_eq!(guard_running(&pid_file, listen, me()), None);
         for junk in ["", "12 34\n", "-1\n", "99999999999999999999\n"] {
             fs::write(&pid_file, junk).unwrap();
-            assert_eq!(guard_running(&pid_file, "127.0.0.2:53"), None, "{junk:?}");
+            assert_eq!(guard_running(&pid_file, listen, me()), None, "{junk:?}");
         }
         // A command line that names Guard on the address, as the hook's own
         // check reads it. The `; :` keeps sh from becoming `sleep` by exec.
@@ -547,12 +677,16 @@ mod tests {
             .unwrap();
         let pid = child.id();
         fs::write(&pid_file, format!("{pid}\n")).unwrap();
-        let found = guard_running(&pid_file, "127.0.0.2:53");
-        let other = guard_running(&pid_file, "127.0.0.2:5353");
+        let found = guard_running(&pid_file, listen, me());
+        let other = guard_running(&pid_file, "127.0.0.2:5353", me());
+        // The same command line in a process of another user's: an app that
+        // took the pid.
+        let not_roots = guard_running(&pid_file, listen, me() + 1);
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(found, Some(pid));
         assert_eq!(other, None);
+        assert_eq!(not_roots, None);
     }
 
     #[test]

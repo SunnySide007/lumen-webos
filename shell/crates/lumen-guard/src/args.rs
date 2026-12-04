@@ -14,7 +14,7 @@ usage: lumen-guard --listen ADDR:PORT --upstream ADDR:PORT --rules DIR --log DIR
                    [--tls on|off] [--tls-file FILE] [--tls-server ADDR:PORT]...
                    [--tls-name NAME] [--tls-ca FILE] [--clock-floor UNIX]
        lumen-guard --probe ADDR:PORT [--name NAME]
-       lumen-guard supervise
+       lumen-guard supervise [--root DIR]
 
 Takes the DNS queries that reach --listen (UDP and TCP) and logs each to
 DIR/lookups.log with the verdict of the rules in --rules: a name resolves only
@@ -54,6 +54,8 @@ rules at it once it answers, watches it every 5 s, and puts connman's
 resolver back (fail open) when Guard exits, stops answering, the mount goes,
 the kill switch appears or SIGTERM comes. One at a time; it logs to
 /var/lib/lumen/log/lumen-guard.log (docs/specs/privacy.md, \"Lumen Guard\").
+--root moves every one of its paths under DIR, an absolute folder, for the
+tests that run it; the boot hook never passes it.
 ";
 
 /// The DSCP value Guard marks its upstream packets with unless told otherwise:
@@ -105,17 +107,24 @@ pub enum Command {
         addr: SocketAddrV4,
         name: String,
     },
-    /// The boot hook's work (src/supervise): it takes no arguments.
-    Supervise,
+    /// The boot hook's work (src/supervise), with every path under `root`:
+    /// `/`, unless a test passes `--root`.
+    Supervise {
+        root: PathBuf,
+    },
     Help,
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
     if args.first().is_some_and(|a| a == "supervise") {
-        return if args.len() == 1 {
-            Ok(Command::Supervise)
-        } else {
-            Err("supervise takes no arguments".to_owned())
+        return match &args[1..] {
+            [] => Ok(Command::Supervise {
+                root: PathBuf::from("/"),
+            }),
+            [flag, root] if flag == "--root" && root.starts_with('/') => Ok(Command::Supervise {
+                root: PathBuf::from(root),
+            }),
+            _ => Err("supervise takes only --root DIR, an absolute folder".to_owned()),
         };
     }
     let (mut listen, mut upstream, mut rules, mut log, mut status) = (None, None, None, None, None);
@@ -456,8 +465,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_supervise_alone() {
-        assert_eq!(parse(&args(&["supervise"])), Ok(Command::Supervise));
+    fn parses_supervise_alone_or_with_a_root() {
+        assert_eq!(
+            parse(&args(&["supervise"])),
+            Ok(Command::Supervise {
+                root: PathBuf::from("/")
+            })
+        );
+        assert_eq!(
+            parse(&args(&["supervise", "--root", "/tmp/t"])),
+            Ok(Command::Supervise {
+                root: PathBuf::from("/tmp/t")
+            })
+        );
+        assert!(parse(&args(&["supervise", "--root", "relative"])).is_err());
+        assert!(parse(&args(&["supervise", "--root"])).is_err());
         assert!(parse(&args(&["supervise", "--listen", "127.0.0.2:53"])).is_err());
         assert!(parse(&args(&["supervise", "now"])).is_err());
         // Only as the first word: a flag's value is never a mode.

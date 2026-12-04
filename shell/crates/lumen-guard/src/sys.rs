@@ -16,7 +16,8 @@
 //! * the bind mount of Guard's `resolv.conf` over connman's, made read-only,
 //!   and its undoing (`mount` and `umount2`, as busybox's `mount --bind`,
 //!   `mount -o remount,bind,ro` and `umount` call them);
-//! * its output moved to its log (`dup2`), and SIGHUP ignored.
+//! * its output moved to its log (`dup2`), SIGHUP ignored, SIGCHLD at its
+//!   default, and the descriptors it inherited closed.
 //!
 //! It also gives the TV build the one C function its old glibc lacks,
 //! `getauxval`, as lumen-shell's `compat.rs` does.
@@ -35,6 +36,9 @@ use crate::status::Date;
 
 /// `open`'s flag that refuses a link in the last part of the path.
 pub const O_NOFOLLOW: libc::c_int = libc::O_NOFOLLOW;
+/// `open`'s flag that keeps a FIFO from blocking the open; no change for a
+/// plain file.
+pub const O_NONBLOCK: libc::c_int = libc::O_NONBLOCK;
 
 /// Marks every packet the socket sends with `dscp` (0 to 63).
 pub fn set_dscp(sock: BorrowedFd<'_>, dscp: u8) -> io::Result<()> {
@@ -249,6 +253,45 @@ pub fn ignore_hangup() -> io::Result<()> {
     Ok(())
 }
 
+/// SIGCHLD back to its default, whatever the parent left: with it ignored
+/// the kernel reaps the forwarder by itself, and the supervisor could no
+/// longer wait for it or tell that it ended.
+pub fn default_child_signal() -> io::Result<()> {
+    // SAFETY: SIG_DFL installs no handler, so nothing runs on the signal;
+    // signal() takes two integers and touches no memory.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Closes every descriptor above stderr that this process inherited, so the
+/// supervisor and the forwarder it starts hold nothing of the caller's (a
+/// pipe that would keep an SSH session open, or a file of the boot's).
+/// Called first thing in the supervisor's `main`, before it opens anything.
+pub fn close_inherited_fds() {
+    // Listed first, then closed: the listing's own descriptor is closed when
+    // the iterator drops, before the loop, so it is among those that fail.
+    let fds: Vec<libc::c_int> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(dir) => dir
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .collect(),
+        Err(_) => return,
+    };
+    for fd in fds {
+        // SAFETY: close takes an integer and touches no memory. Each of these
+        // descriptors came from the parent: this runs before the supervisor
+        // opens anything, and std opens nothing above 2 before `main`, so no
+        // File or socket in this process owns one and none is left dangling.
+        // A descriptor already closed only fails with EBADF.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 fn c_path(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
@@ -276,7 +319,8 @@ pub fn bind_mount(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 /// Makes the bind mount at `target` read-only, as busybox's `mount -o
-/// remount,bind,ro source target` does: the flags it passes, and no others.
+/// remount,bind,ro source target` does: the flags it passes, less MS_SILENT,
+/// which only keeps some kernel messages out of the log.
 pub fn remount_bind_read_only(source: &Path, target: &Path) -> io::Result<()> {
     let (s, t) = (c_path(source)?, c_path(target)?);
     let flags = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
@@ -297,11 +341,12 @@ pub fn remount_bind_read_only(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Takes the topmost mount at `target` away, as busybox's `umount` does.
+/// Takes the topmost mount at `target` away, as busybox's `umount` does, but
+/// never through a link in the last part of the path (UMOUNT_NOFOLLOW).
 pub fn unmount(target: &Path) -> io::Result<()> {
     let t = c_path(target)?;
-    // SAFETY: a NUL-terminated path that outlives the call, and no flags.
-    if unsafe { libc::umount2(t.as_ptr(), 0) } != 0 {
+    // SAFETY: a NUL-terminated path that outlives the call, and one flag.
+    if unsafe { libc::umount2(t.as_ptr(), libc::UMOUNT_NOFOLLOW) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

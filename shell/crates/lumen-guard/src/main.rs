@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     match args::parse(&argv) {
         Ok(Command::Run(config)) => run(*config),
         Ok(Command::Probe { addr, name }) => probe(addr, &name),
-        Ok(Command::Supervise) => supervise::main(),
+        Ok(Command::Supervise { root }) => supervise::main(&root),
         Ok(Command::Help) => {
             print!("{}", args::USAGE);
             ExitCode::SUCCESS

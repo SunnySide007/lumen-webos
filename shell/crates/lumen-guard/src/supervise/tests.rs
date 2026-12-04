@@ -44,6 +44,8 @@ struct Fake {
     /// Default-name probes that fail before the first answer.
     probe_fails: u32,
     probes: u32,
+    /// How long the default-name probe that answers takes, in ms.
+    answer_ms: u64,
     check_fails: bool,
     /// Heartbeat answers in turn; an answer once they run out.
     heartbeats: VecDeque<bool>,
@@ -63,8 +65,12 @@ struct Fake {
     connman_writes_at: Option<u64>,
 
     nat: Vec<String>,
-    add_fails: bool,
+    /// `-A` runs that fail before one goes through.
+    add_failures: u32,
+    /// `-S` listings that fail before one goes through.
+    list_failures: u32,
     delete_by_spec_fails: bool,
+    delete_by_number_fails: bool,
     pid_file: Option<String>,
     pid_file_replaced_at: Option<u64>,
 }
@@ -222,7 +228,8 @@ impl Os for Fake {
         self.upstream.clone()
     }
 
-    fn spawn(&mut self, args: &[String]) -> Result<u32, String> {
+    fn spawn(&mut self, upstream: Ipv4Addr) -> Result<u32, String> {
+        let args = forwarder_args(std::path::Path::new(DIR), upstream);
         self.record(format!("spawn {}", args.join(" ")));
         if self.spawn_fails {
             return Err(format!("{BIN}: No such file or directory"));
@@ -279,6 +286,8 @@ impl Os for Fake {
             };
         if !answer {
             self.t += 2000;
+        } else if name == DEFAULT_PROBE_NAME {
+            self.t += self.answer_ms;
         }
         answer
     }
@@ -356,7 +365,8 @@ impl Os for Fake {
             })
         };
         if let Some(spec) = line.strip_prefix("-t nat -A OUTPUT ") {
-            if self.add_fails {
+            if self.add_failures > 0 {
+                self.add_failures -= 1;
                 return refused("iptables: No chain/target/match by that name.");
             }
             self.nat.push(spec.to_owned());
@@ -364,7 +374,7 @@ impl Os for Fake {
         }
         if let Some(rest) = line.strip_prefix("-t nat -D OUTPUT ") {
             if let Ok(n) = rest.parse::<usize>() {
-                if (1..=self.nat.len()).contains(&n) {
+                if !self.delete_by_number_fails && (1..=self.nat.len()).contains(&n) {
                     self.nat.remove(n - 1);
                     return ok(String::new());
                 }
@@ -379,6 +389,10 @@ impl Os for Fake {
             return refused("iptables: Bad rule (does a matching rule exist in that chain?).");
         }
         match line.as_str() {
+            "-t nat -S OUTPUT" if self.list_failures > 0 => {
+                self.list_failures -= 1;
+                refused("iptables: Resource temporarily unavailable.")
+            }
             "-t nat -S OUTPUT" => {
                 let mut out = "-P OUTPUT ACCEPT\n".to_owned();
                 for rule in &self.nat {
@@ -655,10 +669,10 @@ fn a_lock_that_cannot_be_trusted_is_refused_too() {
         ..fake()
     });
     assert_eq!(code, 1);
-    // Said in the log, and nothing else done.
+    // Said on the caller's stderr, then in the log, and nothing else done.
     let done: Vec<&str> = tv.done.iter().map(|(_, d)| d.as_str()).collect();
     let said = format!("say {DIR} is writable by others (drwxrwxrwx); nothing done");
-    assert_eq!(done, ["log", said.as_str()]);
+    assert_eq!(done, [said.as_str(), "log", said.as_str()]);
 }
 
 #[test]
@@ -672,14 +686,18 @@ fn the_kill_switch_at_the_start_does_nothing_at_all() {
 }
 
 #[test]
-fn with_guard_already_running_nothing_is_done() {
+fn a_guard_with_no_supervisor_is_left_alone_and_said() {
+    // An old hook's, during the swap, or one whose supervisor died: never
+    // taken down by a fresh supervisor.
     let (code, tv) = run(Fake {
         running: Some(777),
         ..fake()
     });
     assert_eq!(code, 0);
-    assert!(tv.said("Guard already runs (pid 777); nothing done"));
-    assert!(!tv.did("spawn") && !tv.did("iptables") && !tv.did("umount"));
+    assert!(tv.said(
+        "Guard (pid 777) runs with no supervisor; tools/guard.sh remove or guard-undo.sh first; nothing done"
+    ));
+    assert!(!tv.did("spawn") && !tv.did("iptables") && !tv.did("umount") && !tv.did("TERM"));
 }
 
 #[test]
@@ -688,7 +706,9 @@ fn without_a_binary_or_an_upstream_nothing_is_started() {
         no_binary: true,
         ..fake()
     });
-    assert!(tv.said("no /var/lib/lumen/guard/lumen-guard; nothing done"));
+    assert!(tv.said(
+        "/var/lib/lumen/guard/lumen-guard is missing, or not a program only root can change; nothing done"
+    ));
     assert!(!tv.did("spawn"));
     for (found, shown) in [("", ""), ("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "0.0.0.0")] {
         let (_, tv) = run(Fake {
@@ -747,7 +767,7 @@ fn each_failed_step_of_the_start_fails_open_with_nothing_left() {
         ),
         (
             Fake {
-                add_fails: true,
+                add_failures: u32::MAX,
                 ..fake()
             },
             "FAILED to add the nat rules",
@@ -838,8 +858,12 @@ fn a_forwarder_that_ignores_sigterm_is_killed_after_five_seconds() {
 
 #[test]
 fn the_pid_file_goes_only_while_it_names_this_runs_forwarder() {
-    // Someone (guard-undo.sh, then an old hook) wrote another Guard's pid
-    // there while this one ran: it stays.
+    // Someone wrote another Guard's pid there while this one ran. The hook
+    // then undid nothing at all ("another Guard runs now, so nothing is
+    // undone"), guessing the mount and rules were the newer Guard's; the
+    // supervisor holds the lock, so no other supervisor's Guard can be in
+    // place, and it fails open in full. Only the pid file, which now names
+    // the other Guard, stays.
     let (_, tv) = run(Fake {
         dies_at: Some(10_000),
         pid_file_replaced_at: Some(5_000),
@@ -854,4 +878,112 @@ fn the_pid_file_goes_only_while_it_names_this_runs_forwarder() {
     });
     assert!(tv.did("rm pid file"));
     assert_eq!(tv.pid_file, None);
+}
+
+#[test]
+fn sigterm_before_the_forwarder_starts_starts_nothing() {
+    let (code, tv) = run(Fake {
+        stop_at: Some(0),
+        ..fake()
+    });
+    assert_eq!(code, 0);
+    assert!(tv.said(&format!(
+        "{ASKED_TO_STOP}; Guard not started, nothing changed (fail open)"
+    )));
+    assert!(!tv.did("spawn") && !tv.did("iptables") && !tv.did("umount"));
+    assert!(tv.did("release"));
+}
+
+#[test]
+fn sigterm_while_the_answering_probe_waits_fails_open_with_nothing_in_place() {
+    // The first probe answers 1.5 s in; the SIGTERM came at 1 s.
+    let (_, tv) = run(Fake {
+        answer_ms: 1_500,
+        stop_at: Some(1_000),
+        ..fake()
+    });
+    for never in ["write ours", "mount --bind", "iptables -t nat -A"] {
+        assert!(!tv.did(never), "{never}");
+    }
+    assert!(tv.did("TERM"));
+    tv.failed_open(ASKED_TO_STOP);
+}
+
+#[test]
+fn the_kill_switch_while_the_answering_probe_waits_fails_open_with_nothing_in_place() {
+    let (_, tv) = run(Fake {
+        answer_ms: 1_500,
+        kill_at: Some(1_000),
+        ..fake()
+    });
+    assert!(!tv.did("write ours") && !tv.did("mount --bind"));
+    tv.failed_open(KILL_SWITCH);
+}
+
+#[test]
+fn a_listing_that_fails_once_is_tried_again_a_second_later() {
+    let (_, tv) = run(Fake {
+        list_failures: 1,
+        stop_at: Some(60_000),
+        ..fake()
+    });
+    assert!(tv.said("iptables -t nat -S OUTPUT: iptables: Resource temporarily unavailable."));
+    let lists: Vec<u64> = tv
+        .done
+        .iter()
+        .filter(|(_, d)| d == "iptables -t nat -S OUTPUT")
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(lists[1] - lists[0], 1_000);
+    assert!(tv.said("Guard answers and resolv.conf names it"));
+    tv.failed_open(ASKED_TO_STOP);
+}
+
+#[test]
+fn a_rule_that_fails_to_go_in_once_is_tried_again() {
+    let (_, tv) = run(Fake {
+        add_failures: 1,
+        stop_at: Some(60_000),
+        ..fake()
+    });
+    assert_eq!(tv.count("iptables -t nat -A"), 3);
+    assert!(tv.said("Guard answers and resolv.conf names it"));
+    tv.failed_open(ASKED_TO_STOP);
+}
+
+#[test]
+fn rules_that_cannot_be_listed_are_never_added_and_the_failure_is_said() {
+    // The hook took a failed listing for "no rules" and added its own, which
+    // its fail-open could then not find. Twice failed, it counts as failed.
+    let (_, tv) = run(Fake {
+        list_failures: u32::MAX,
+        ..fake()
+    });
+    assert!(!tv.did("iptables -t nat -A"));
+    assert!(tv.said(
+        "FAILED to list or remove earlier nat rules, so none is added; \
+         resolv.conf is connman's, no nat rules; FAILED to remove a nat rule, \
+         Guard stopped (fail open)"
+    ));
+    assert_eq!(tv.mounts, 0);
+    assert!(!tv.alive);
+    assert!(tv.at("umount") < tv.at("TERM"));
+}
+
+#[test]
+fn a_delete_by_number_that_fails_is_never_tried_twice() {
+    // Had the first gone through after all, a second try would take out
+    // whatever rule moved up to that number: someone else's, here.
+    let (_, tv) = run(Fake {
+        nat: vec![OTHER_RULE.to_owned()],
+        delete_by_spec_fails: true,
+        delete_by_number_fails: true,
+        stop_at: Some(30_000),
+        ..fake()
+    });
+    assert_eq!(tv.count("iptables -t nat -D OUTPUT 3"), 1);
+    assert!(tv.nat.contains(&OTHER_RULE.to_owned()));
+    assert!(tv.said(&format!(
+        "{ASKED_TO_STOP}; resolv.conf is connman's, no nat rules; FAILED to remove a nat rule, Guard stopped (fail open)"
+    )));
 }

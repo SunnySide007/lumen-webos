@@ -6,14 +6,15 @@
 //!
 //! 1. **Start-up checks.** The kill switch (`/var/luna/preferences/
 //!    lumen_disable`) ends it at once with nothing changed. Then the lock:
-//!    one supervisor at a time, by an `flock` on a root-only file in
-//!    `/var/lib/lumen/guard` that it holds for its whole life, so a second
-//!    one refuses and two can never undo each other's work (the hook's
-//!    watchdog races, as on the B9 on 2026-11-10). Then the log,
-//!    `/var/lib/lumen/log/lumen-guard.log`, the run before kept as `.1`, in
-//!    a folder only root can write; with none, it runs unlogged. A Guard
-//!    already running (the pid file names one: an old hook's) means nothing
-//!    is done; so do a missing binary and a missing or loopback upstream.
+//!    `/var/lib/lumen` and `/var/lib/lumen/guard` must be root's alone, and
+//!    one supervisor runs at a time, by an `flock` on a root-only file there
+//!    that it holds for its whole life, so a second one refuses and two can
+//!    never undo each other's work (the hook's watchdog races, as on the B9
+//!    on 2026-11-10). Then the log, `/var/lib/lumen/log/lumen-guard.log`,
+//!    the run before kept as `.1`, in a folder only root can write; with
+//!    none, it runs unlogged. A Guard already running with no supervisor
+//!    (the pid file names one: an old hook's) means nothing is done; so do a
+//!    binary that isn't root's alone and a missing or loopback upstream.
 //! 2. **Starting Guard:** the forwarder, `lumen-guard --listen 127.0.0.2:53
 //!    …`, as a child process whose pid goes in the pid file. The supervisor
 //!    outlives it, so it can fail open when it dies.
@@ -32,7 +33,8 @@
 //!
 //! Everything the TV does goes through [`Os`], so the tests (tests.rs) run
 //! all of it against a fake: the order, each trigger and each failure. The
-//! real one is tv.rs; files.rs reads and writes the files.
+//! real one is tv.rs; files.rs reads and writes the files; tests/supervise.rs
+//! runs the real binary as root with every path under a folder of its own.
 
 mod files;
 #[cfg(test)]
@@ -40,6 +42,7 @@ mod tests;
 mod tv;
 
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -94,6 +97,9 @@ const MISSES: u32 = 3;
 const STOP_SECONDS: u32 = 5;
 const UNMOUNT_TRIES: u32 = 10;
 const RULE_TRIES: u32 = 10;
+/// An iptables step that fails is tried once more, a second later: another
+/// program may hold the xtables lock for a moment.
+const IPTABLES_TRIES: u32 = 2;
 const ONE_SECOND: Duration = Duration::from_secs(1);
 
 const KILL_SWITCH: &str = "the kill switch appeared";
@@ -115,6 +121,18 @@ pub enum Taken {
     Held(String),
 }
 
+/// How an iptables step is run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Tried once more after a failure; its errors said.
+    Retried,
+    /// Tried once, its errors said: a delete by number, which a second try
+    /// could aim at another rule if the first had gone through.
+    Once,
+    /// Tried once and silent: it has a fallback of its own.
+    Quiet,
+}
+
 /// Everything the supervisor does to the TV, one call each.
 pub trait Os {
     /// One line for the log (for stderr, before the log is open).
@@ -125,16 +143,18 @@ pub trait Os {
     fn sleep(&mut self, time: Duration);
     /// A sleep that ends early when SIGTERM comes.
     fn sleep_or_stop(&mut self, time: Duration);
+    /// Guard's folders checked, then the lock taken (or found held).
     fn lock(&mut self) -> Result<Taken, String>;
     /// The log rotated and opened, with this process's output moved there
     /// (or to /dev/null, saying why on stderr first).
     fn open_log(&mut self);
-    /// A Guard the pid file names that runs now.
+    /// A Guard of root's the pid file names that runs now.
     fn guard_running(&mut self) -> Option<u32>;
+    /// The binary is a program only root can change.
     fn binary_ok(&mut self) -> bool;
     fn upstream(&mut self) -> String;
-    /// Starts the forwarder with `args`; its pid.
-    fn spawn(&mut self, args: &[String]) -> Result<u32, String>;
+    /// Starts the forwarder ([`forwarder_args`]); its pid.
+    fn spawn(&mut self, upstream: Ipv4Addr) -> Result<u32, String>;
     fn alive(&mut self) -> bool;
     fn terminate(&mut self);
     fn kill(&mut self);
@@ -157,11 +177,12 @@ pub trait Os {
     fn release(&mut self);
 }
 
-/// The forwarder's command line, as the hook started it. The owner's files
-/// (tools/guard.sh block, owner, learn, tls): Guard reads each within a
-/// second of a change and only if it is root's alone.
-pub fn forwarder_args(upstream: Ipv4Addr) -> Vec<String> {
-    let dir = DIR;
+/// The forwarder's command line, as the hook started it, with Guard's
+/// folder `dir` (DIR on the TV). The owner's files (tools/guard.sh block,
+/// owner, learn, tls): Guard reads each within a second of a change and only
+/// if it is root's alone.
+pub fn forwarder_args(dir: &Path, upstream: Ipv4Addr) -> Vec<String> {
+    let dir = dir.display();
     vec![
         "--listen".to_owned(),
         LISTEN.to_owned(),
@@ -170,7 +191,7 @@ pub fn forwarder_args(upstream: Ipv4Addr) -> Vec<String> {
         "--rules".to_owned(),
         format!("{dir}/rules"),
         "--log".to_owned(),
-        dir.to_owned(),
+        dir.to_string(),
         "--status".to_owned(),
         format!("{dir}/status"),
         "--dscp".to_owned(),
@@ -256,11 +277,14 @@ impl<O: Os> Supervisor<O> {
                 ));
                 return 1;
             }
-            // A lock that can't be trusted: said in the log, for
-            // tools/guard.sh status after a boot.
+            // Guard's folders not root's alone, or a lock that can't be
+            // trusted: said on the caller's stderr, then in the log if one
+            // can be had, for tools/guard.sh status after a boot.
             Err(err) => {
+                let line = format!("{err}; nothing done");
+                self.say(&line);
                 self.os.open_log();
-                self.say(&format!("{err}; nothing done"));
+                self.say(&line);
                 return 1;
             }
         }
@@ -272,12 +296,19 @@ impl<O: Os> Supervisor<O> {
     }
 
     fn start(&mut self) -> u8 {
+        // Left alone, whatever it is: a fresh supervisor never takes down a
+        // Guard it didn't start (an old hook's, during the swap, has its own
+        // watchdog; one whose supervisor died needs a person).
         if let Some(pid) = self.os.guard_running() {
-            self.say(&format!("Guard already runs (pid {pid}); nothing done"));
+            self.say(&format!(
+                "Guard (pid {pid}) runs with no supervisor; tools/guard.sh remove or guard-undo.sh first; nothing done"
+            ));
             return 0;
         }
         if !self.os.binary_ok() {
-            self.say(&format!("no {BIN}; nothing done"));
+            self.say(&format!(
+                "{BIN} is missing, or not a program only root can change; nothing done"
+            ));
             return 0;
         }
         let found = self.os.upstream();
@@ -287,7 +318,15 @@ impl<O: Os> Supervisor<O> {
             ));
             return 0;
         };
-        let pid = match self.os.spawn(&forwarder_args(upstream)) {
+        // The kill switch or a SIGTERM since the start: nothing is running
+        // yet, so nothing needs undoing.
+        if let Some(why) = self.halted() {
+            self.say(&format!(
+                "{why}; Guard not started, nothing changed (fail open)"
+            ));
+            return 0;
+        }
+        let pid = match self.os.spawn(upstream) {
             Ok(pid) => pid,
             Err(err) => {
                 self.say(&format!(
@@ -339,6 +378,11 @@ impl<O: Os> Supervisor<O> {
                 return Err(ASKED_TO_STOP.to_owned());
             }
         }
+        // The kill switch or a SIGTERM while the last probe waited for its
+        // answer: nothing is in place yet, so the fail-open only stops Guard.
+        if let Some(why) = self.halted() {
+            return Err(why);
+        }
 
         if let Err(err) = self.os.write_ours() {
             self.say(&err);
@@ -369,7 +413,12 @@ impl<O: Os> Supervisor<O> {
         if !self.os.probe(CHECK) {
             return Err(format!("no answer for {CHECK} through Guard"));
         }
-        self.remove_rules();
+        // Earlier rules out first, so none is doubled; and a rule is added
+        // only once the rules can be listed, since the fail-open finds them
+        // by that listing.
+        if !self.remove_rules() {
+            return Err("FAILED to list or remove earlier nat rules, so none is added".to_owned());
+        }
         if !(self.add_rule("udp", upstream) && self.add_rule("tcp", upstream)) {
             return Err("FAILED to add the nat rules".to_owned());
         }
@@ -469,40 +518,58 @@ impl<O: Os> Supervisor<O> {
         true
     }
 
-    fn iptables(&mut self, args: &[&str], quiet: bool) -> Option<Output> {
-        match self.os.iptables(args) {
-            Ok(out) => {
-                let err = out.stderr.trim();
-                if !out.success && !quiet && !err.is_empty() {
-                    let err = err.to_owned();
-                    self.say(&format!("iptables {}: {err}", args.join(" ")));
-                }
-                Some(out)
+    /// One iptables step, run as `step` says; what the last try left (None
+    /// if iptables couldn't be run at all).
+    fn iptables(&mut self, args: &[&str], step: Step) -> Option<Output> {
+        let tries = if step == Step::Retried {
+            IPTABLES_TRIES
+        } else {
+            1
+        };
+        let mut last = None;
+        for n in 1..=tries {
+            if n > 1 {
+                self.os.sleep(ONE_SECOND);
             }
-            Err(err) => {
-                if !quiet {
-                    self.say(&err);
+            match self.os.iptables(args) {
+                Ok(out) if out.success => return Some(out),
+                Ok(out) => {
+                    let err = out.stderr.trim();
+                    if step != Step::Quiet && !err.is_empty() {
+                        let err = err.to_owned();
+                        self.say(&format!("iptables {}: {err}", args.join(" ")));
+                    }
+                    last = Some(out);
                 }
-                None
+                Err(err) => {
+                    if step != Step::Quiet {
+                        self.say(&err);
+                    }
+                    last = None;
+                }
             }
         }
+        last
     }
 
     fn add_rule(&mut self, proto: &str, upstream: Ipv4Addr) -> bool {
         let rule = rule(proto, upstream);
         let mut args = vec!["-t", "nat", "-A", "OUTPUT"];
         args.extend(rule.iter().map(String::as_str));
-        self.iptables(&args, false).is_some_and(|out| out.success)
+        self.iptables(&args, Step::Retried)
+            .is_some_and(|out| out.success)
     }
 
     /// The hook's `remove_rules`: every rule that sends lookups to Guard,
     /// deleted by the spec iptables prints for it, so it needs no upstream;
-    /// by its number when iptables won't take its own spec back.
+    /// by its number when iptables won't take its own spec back. Unlike the
+    /// hook, a listing that fails (twice) counts as a failure, not as "no
+    /// rules".
     fn remove_rules(&mut self) -> bool {
         let mut n = 0;
         loop {
             let Some(listed) = self
-                .iptables(&["-t", "nat", "-S", "OUTPUT"], false)
+                .iptables(&["-t", "nat", "-S", "OUTPUT"], Step::Retried)
                 .filter(|out| out.success)
             else {
                 return false;
@@ -515,7 +582,9 @@ impl<O: Os> Supervisor<O> {
             }
             let mut args = vec!["-t", "nat", "-D"];
             args.extend(spec.split_whitespace());
-            let gone = self.iptables(&args, true).is_some_and(|out| out.success);
+            let gone = self
+                .iptables(&args, Step::Quiet)
+                .is_some_and(|out| out.success);
             if !gone && !self.remove_rule_by_number() {
                 return false;
             }
@@ -529,7 +598,7 @@ impl<O: Os> Supervisor<O> {
         let to = format!("to:{LISTEN}");
         let Some(listed) = self.iptables(
             &["-t", "nat", "-L", "OUTPUT", "-n", "--line-numbers"],
-            false,
+            Step::Retried,
         ) else {
             return false;
         };
@@ -544,16 +613,21 @@ impl<O: Os> Supervisor<O> {
         else {
             return false;
         };
-        self.iptables(&["-t", "nat", "-D", "OUTPUT", &num], false)
+        self.iptables(&["-t", "nat", "-D", "OUTPUT", &num], Step::Once)
             .is_some_and(|out| out.success)
     }
 }
 
-/// `lumen-guard supervise`, on the TV.
-pub fn main() -> ExitCode {
-    let mut os = tv::Tv::default();
+/// `lumen-guard supervise`, on the TV, with every path under `root` (`/`;
+/// another folder only in tests/supervise.rs).
+pub fn main(root: &Path) -> ExitCode {
+    // First, before anything here opens a file of its own.
+    sys::close_inherited_fds();
+    let paths = tv::Paths::under(root);
+    let mut os = tv::Tv::new(paths.clone());
     for (what, result) in [
         ("SIGHUP", sys::ignore_hangup()),
+        ("SIGCHLD", sys::default_child_signal()),
         ("SIGTERM", sys::catch_stop_signals()),
     ] {
         if let Err(err) = result {
@@ -563,5 +637,6 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    tv::arm_panic_hook(paths);
     ExitCode::from(Supervisor::new(os).run())
 }
