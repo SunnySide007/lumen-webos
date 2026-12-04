@@ -11,7 +11,8 @@
 //! once, within its deadline, the connect too: lumend absent, refusing,
 //! silent or speaking anything but the protocol is an error, and the shell
 //! goes on without the copy's icons or the Privacy panel. lumend may also
-//! say unasked that a copy changed Lumen's folder ([`Answer::NewCopy`]).
+//! say unasked that a copy is new in Lumen's folder ([`Answer::NewCopy`]);
+//! a kept connection that ends says so too ([`Answer::Lost`]).
 
 use lumend_proto::{Icons, Status};
 
@@ -30,8 +31,12 @@ pub enum Answer {
     Status(Result<Status, String>),
     Icons(Result<Icons, String>),
     /// lumend's word, unasked, that a copy the shell did not ask for (the
-    /// walk's after an install, the bus's) changed Lumen's folder.
+    /// walk's after an install, the bus's, or one by hand) is in Lumen's
+    /// folder.
     NewCopy(Icons),
+    /// The kept connection ended: nothing more comes unasked until one is
+    /// made again, at the next ask.
+    Lost,
 }
 
 impl Answer {
@@ -102,7 +107,8 @@ mod socket {
     /// The longest an `icons` may take: a first copy reads every icon, and
     /// one under way answers it too.
     const ICONS_WAIT: Duration = Duration::from_secs(60);
-    /// The longest the connection and its `hello` may take, and each write.
+    /// The longest the connect may take; then the `hello`'s write and its
+    /// answer, each, and each write after.
     const CONNECT_WAIT: Duration = Duration::from_secs(2);
     /// Asks waiting at once: the launcher makes one of each kind at most.
     const MAX_PENDING: usize = 4;
@@ -458,9 +464,9 @@ mod socket {
                 self.late.remove(at);
             }
             match answer {
-                // A copy that changed Lumen's folder, told unasked, or the
-                // late answer to an ask given up: the shell lists again.
-                Answer::Icons(Ok(made @ Icons::Changed { .. })) => {
+                // A copy new in Lumen's folder, told unasked, or the late
+                // answer to an ask given up: the shell lists again.
+                Answer::Icons(Ok(made @ (Icons::Changed { .. } | Icons::Recent))) => {
                     self.answer(Answer::NewCopy(made));
                 }
                 // Any other late answer, or a word on a copy unasked that
@@ -490,14 +496,19 @@ mod socket {
             }
         }
 
-        /// The connection is gone, or given up: every ask waiting fails.
+        /// The connection is gone, or given up: every ask waiting fails,
+        /// and the launcher hears that nothing more comes unasked.
         fn lost(&mut self, why: &str) {
-            if self.conn.take().is_some() {
+            let had = self.conn.take().is_some();
+            if had {
                 info!("lumend: {why}");
             }
             self.late.clear();
             while let Some((ask, _)) = self.pending.pop_front() {
                 self.answer(Answer::failed(ask, why));
+            }
+            if had {
+                self.answer(Answer::Lost);
             }
         }
     }
@@ -720,12 +731,14 @@ mod socket {
                 let mut link = fake.link();
                 link.ask(Ask::Icons);
                 link.ask(Ask::Status);
-                let got = wait(&mut link, 2);
+                let got = wait(&mut link, 3);
                 assert!(
-                    got.iter()
+                    got[..2]
+                        .iter()
                         .all(|a| matches!(a, Answer::Status(Err(_)) | Answer::Icons(Err(_)))),
                     "{name}: {got:?}"
                 );
+                assert_eq!(got[2..], [Answer::Lost], "{name}");
             }
         }
 
@@ -747,10 +760,11 @@ mod socket {
             assert_eq!(wait(&mut link, 1), [Answer::Status(Ok(Status::default()))]);
             link.ask(Ask::Icons);
             assert_eq!(
-                wait(&mut link, 1),
-                [Answer::Icons(
-                    Err("lumend closed the connection".to_owned())
-                )]
+                wait(&mut link, 2),
+                [
+                    Answer::Icons(Err("lumend closed the connection".to_owned())),
+                    Answer::Lost
+                ]
             );
             link.ask(Ask::Status);
             assert_eq!(wait(&mut link, 1), [Answer::Status(Ok(Status::default()))]);
@@ -817,9 +831,16 @@ mod socket {
                     refused: 2
                 }))
             );
-            // A status nobody owes ends it.
+            // And word of a copy another made (a `lumend icons` by hand).
+            worker.line("icons recent");
+            assert_eq!(from_worker.try_recv(), Ok(Answer::NewCopy(Icons::Recent)));
+            // A status nobody owes ends it, and the launcher hears so.
             worker.line(Reply::Status(Status::default()).line().trim_end());
             assert!(worker.conn.is_none());
+            assert_eq!(from_worker.try_recv(), Ok(Answer::Lost));
+            // With no connection to lose, nothing more is said.
+            worker.lost("again");
+            assert!(from_worker.try_recv().is_err());
             drop(to_worker);
             drop(msgs);
         }

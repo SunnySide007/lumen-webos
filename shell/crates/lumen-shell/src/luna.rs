@@ -818,6 +818,13 @@ fn wants_ask_again(answer: &Result<Icons, String>) -> bool {
     matches!(answer, Err(_) | Ok(Icons::Busy))
 }
 
+/// After the kept connection ends (lumend stopped or started again), how
+/// often the launcher asks for the copy, which connects again, and how
+/// many times while no lumend answers: once one does, it hears lumend's
+/// unasked word again, and the answer may bring a new list.
+const REDIAL: Duration = Duration::from_secs(30);
+const REDIALS: usize = 10;
+
 /// Lists and launches through luna, and asks lumend for the icon copy and
 /// the Privacy panel's read.
 pub struct LunaLauncher<B: Bus = Ls2> {
@@ -836,10 +843,15 @@ pub struct LunaLauncher<B: Bus = Ls2> {
     /// When to ask for the copy again, and how many times it was.
     ask_again_at: Option<Instant>,
     asked_again: usize,
+    /// Since the kept connection ended: the asks made to connect again
+    /// (`REDIAL`), until lumend answers one.
+    redials: Option<usize>,
     /// Whether the last list took icons from a copy.
     listed_with_copy: bool,
     /// The list made again once the copy changed, on its way.
     relist: Option<Receiver<Result<Listed, String>>>,
+    /// Word of a copy came while that list was on its way: another after.
+    relist_again: bool,
     /// A Privacy read is under way.
     privacy_asked: bool,
     /// Its answer, until taken.
@@ -862,8 +874,10 @@ impl<B: Bus> LunaLauncher<B> {
             icons_waiting: false,
             ask_again_at: None,
             asked_again: 0,
+            redials: None,
             listed_with_copy: false,
             relist: None,
+            relist_again: false,
             privacy_asked: false,
             privacy: None,
         }
@@ -906,11 +920,46 @@ impl<B: Bus> LunaLauncher<B> {
         self.lumend.ask(Ask::Icons);
     }
 
-    /// Asks again once `ASK_AGAIN` says, if it says so still.
+    /// Asks again once `ASK_AGAIN` or `REDIAL` says, if it says so still.
     fn ask_again_if_due(&mut self, now: Instant) {
         if self.ask_again_at.is_some_and(|at| at <= now) && !self.icons_waiting {
             self.ask_again_at = None;
             self.ask_icons();
+        }
+    }
+
+    /// The next ask at `when`, unless one is due sooner.
+    fn ask_again_by(&mut self, when: Instant) {
+        self.ask_again_at = Some(self.ask_again_at.map_or(when, |at| at.min(when)));
+    }
+
+    /// What comes of an answer to `icons` that brings no new list: another
+    /// ask later, or none.
+    fn after_icons(&mut self, icons: &Result<Icons, String>, now: Instant) {
+        match self.redials {
+            // Lumend reached, or another answer in the meantime: the
+            // connection is back.
+            Some(_) if icons.is_ok() => self.redials = None,
+            Some(n) if n < REDIALS => {
+                self.redials = Some(n + 1);
+                self.ask_again_by(now + REDIAL);
+                return;
+            }
+            Some(_) => {
+                self.redials = None;
+                info!("lumend icons: no lumend since the connection ended; asked enough");
+                return;
+            }
+            None => {}
+        }
+        if wants_ask_again(icons) {
+            match ASK_AGAIN.get(self.asked_again) {
+                Some(wait) => {
+                    self.asked_again += 1;
+                    self.ask_again_by(now + *wait);
+                }
+                None => info!("lumend icons: asked enough; lumend says when it copies"),
+            }
         }
     }
 }
@@ -928,28 +977,34 @@ impl<B: Bus + Send + 'static> LunaLauncher<B> {
                     self.icons_waiting = false;
                     info!("lumend icons: {}", describe_icons(&icons));
                     if wants_relist(&icons, self.listed_with_copy) {
+                        self.redials = None;
                         self.start_relist();
-                    } else if wants_ask_again(&icons) {
-                        match ASK_AGAIN.get(self.asked_again) {
-                            Some(wait) => {
-                                self.asked_again += 1;
-                                self.ask_again_at = Some(Instant::now() + *wait);
-                            }
-                            None => info!("lumend icons: asked enough; lumend says when it copies"),
-                        }
+                    } else {
+                        self.after_icons(&icons, Instant::now());
                     }
                 }
                 Answer::NewCopy(made) => {
                     info!("lumend icons: {}, unasked", describe_icons(&Ok(made)));
                     self.start_relist();
                 }
+                // Nothing comes unasked until a connection is made again:
+                // an ask in a while makes one.
+                Answer::Lost => {
+                    if self.redials.is_none() {
+                        self.redials = Some(1);
+                        self.asked_again = 0;
+                        self.ask_again_by(Instant::now() + REDIAL);
+                    }
+                }
             }
         }
     }
 
-    /// Lists again on a thread of its own, which nothing waits for.
+    /// Lists again on a thread of its own, which nothing waits for; one
+    /// asked for while a list is on its way follows it.
     fn start_relist(&mut self) {
         if self.relist.is_some() {
+            self.relist_again = true;
             return;
         }
         let (send, listed) = mpsc::channel();
@@ -1020,6 +1075,10 @@ impl<B: Bus + Send + 'static> Launcher for LunaLauncher<B> {
             Err(TryRecvError::Disconnected) => Err("the list's thread stopped".to_owned()),
         };
         self.relist = None;
+        // Word of a newer copy came while it was on its way.
+        if std::mem::take(&mut self.relist_again) {
+            self.start_relist();
+        }
         match listed {
             Ok(listed) => Some(self.take_list(listed, "listed again: ")),
             Err(e) => {
@@ -1817,6 +1876,67 @@ mod tests {
         assert_eq!(icon_of(&apps, "netflix"), Some(netflix));
         assert_eq!(link.asked(), [Ask::Icons], "nothing asked for it");
         let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+    }
+
+    #[test]
+    fn a_lost_connection_is_made_again_by_an_ask_in_a_while() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        assert_eq!(launcher.take_relisted(), None);
+        assert_eq!(launcher.ask_again_in(), None, "a failure is lumend's");
+        // lumend stops, or starts again: the kept connection ends.
+        let lost = |launcher: &mut LunaLauncher<FakeBus>| {
+            link.answer(Answer::Lost);
+            assert_eq!(launcher.take_relisted(), None);
+            let due = launcher.ask_again_in().expect("an ask to connect again");
+            assert!(
+                due <= REDIAL && due > REDIAL - Duration::from_secs(1),
+                "{due:?}"
+            );
+        };
+        lost(&mut launcher);
+        // While no lumend answers: every REDIAL, REDIALS asks, then none.
+        let before = link.asked().len();
+        while launcher.ask_again_in().is_some() {
+            launcher.ask_again_at = Some(Instant::now());
+            assert_eq!(launcher.take_relisted(), None);
+            link.answer(Answer::Icons(Err("no lumend".to_owned())));
+            assert_eq!(launcher.take_relisted(), None);
+            assert!(link.asked().len() - before <= REDIALS, "bounded");
+        }
+        assert_eq!(link.asked().len() - before, REDIALS);
+        assert!(!launcher.relist_pending());
+        // Lost again, and lumend back: its copy, there now, brings a new
+        // list, and nothing more is asked.
+        lost(&mut launcher);
+        launcher.ask_again_at = Some(Instant::now());
+        launcher.take_relisted();
+        link.answer(Answer::Icons(Ok(Icons::Recent)));
+        assert_eq!(relisted(&mut launcher).len(), 11);
+        assert_eq!(launcher.ask_again_in(), None);
+        assert_eq!(launcher.redials, None);
+    }
+
+    #[test]
+    fn word_of_a_copy_while_a_new_list_is_on_its_way_brings_another_after() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        link.answer(Answer::NewCopy(Icons::Recent));
+        link.answer(Answer::NewCopy(Icons::Changed {
+            copied: 1,
+            refused: 0,
+        }));
+        relisted(&mut launcher);
+        assert!(launcher.relist_pending(), "another follows");
+        relisted(&mut launcher);
+        assert!(!launcher.relist_pending());
+        assert_eq!(launcher.bus.sent.lock().unwrap().len(), 9, "three lists");
     }
 
     #[test]
