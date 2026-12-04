@@ -156,6 +156,10 @@ pub fn spawn(program: &Path, args: &[&str], timeout: Duration) -> Result<Output,
     if !program.is_absolute() {
         return Err(format!("{} is not an absolute path", program.display()));
     }
+    // Tests only: held until the child is gone, which takes every fd it
+    // was given with it (`forks`).
+    #[cfg(test)]
+    let _forks = forks::starting();
     #[allow(clippy::disallowed_methods)] // the crate's one place to start a program
     let mut child = Command::new(program)
         .args(args)
@@ -233,6 +237,131 @@ pub fn start_daemon(program: &Path, args: &[&str]) -> Result<std::process::Child
     command
         .spawn()
         .map_err(|e| format!("{}: {e}", program.display()))
+}
+
+/// Tests only: no program starts while a test has a lock file open.
+///
+/// A child starts with a copy of every fd of the test process, other
+/// tests' included, and keeps them until its exec closes them
+/// (`O_CLOEXEC`). An `flock` belongs to the open file, not to the fd, so
+/// a lock a test has let go stays held while a child another test started
+/// is between its fork and its exec, and that test's next take of the
+/// lock is refused: a copy answers busy (icons.rs). On the TV that window
+/// is the same, and harmless there: see icons.rs's `lock`.
+///
+/// So a test holds [`locking`] from before it opens a lock file until
+/// after it closes it, and a program starts under [`starting`], held until
+/// the child has given back what it was given: it has exited, or it has
+/// run code of its own after its exec.
+///
+/// Any number may hold `locking` at once, one inside another's included:
+/// a daemon test holds the lock while the daemon's copy, on its own
+/// thread, tries it. `starting` waits until none holds it. When one side
+/// lets go while the other waits, the other has the next turn, so neither
+/// side keeps the other out. A starter's turn comes only once no lock is
+/// held, so a `locking` inside another's never waits on it. A test never
+/// starts a program while it holds `locking`, nor opens a lock file while
+/// it holds `starting`.
+#[cfg(test)]
+pub mod forks {
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    #[derive(PartialEq)]
+    enum Turn {
+        Any,
+        Lockers,
+        Starters,
+    }
+
+    struct State {
+        /// How many hold `locking`, and how many wait for it.
+        locking: usize,
+        to_lock: usize,
+        /// Whether one holds `starting`, and how many wait for it.
+        starting: bool,
+        to_start: usize,
+        turn: Turn,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        locking: 0,
+        to_lock: 0,
+        starting: false,
+        to_start: 0,
+        turn: Turn::Any,
+    });
+    static CHANGED: Condvar = Condvar::new();
+
+    /// The state. Nothing panics while the mutex is held; were it
+    /// poisoned, the state would still be right. A test that panics gives
+    /// its `Locking` or `Starting` back as it unwinds.
+    fn state() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_until(
+        mut state: MutexGuard<'static, State>,
+        ready: impl Fn(&State) -> bool,
+    ) -> MutexGuard<'static, State> {
+        while !ready(&state) {
+            state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state
+    }
+
+    /// No program starts while this lives.
+    #[must_use]
+    pub struct Locking(());
+
+    pub fn locking() -> Locking {
+        let mut s = state();
+        s.to_lock += 1;
+        let mut s = wait_until(s, |s| !s.starting && s.turn != Turn::Starters);
+        s.to_lock -= 1;
+        if s.to_lock == 0 && s.turn == Turn::Lockers {
+            s.turn = Turn::Any;
+        }
+        s.locking += 1;
+        Locking(())
+    }
+
+    impl Drop for Locking {
+        fn drop(&mut self) {
+            let mut s = state();
+            s.locking -= 1;
+            if s.locking == 0 && s.to_start > 0 {
+                s.turn = Turn::Starters;
+            }
+            CHANGED.notify_all();
+        }
+    }
+
+    /// No test has a lock file open while this lives.
+    #[must_use]
+    pub struct Starting(());
+
+    pub fn starting() -> Starting {
+        let mut s = state();
+        s.to_start += 1;
+        let mut s = wait_until(s, |s| {
+            s.locking == 0 && !s.starting && s.turn != Turn::Lockers
+        });
+        s.to_start -= 1;
+        s.turn = Turn::Any;
+        s.starting = true;
+        Starting(())
+    }
+
+    impl Drop for Starting {
+        fn drop(&mut self) {
+            let mut s = state();
+            s.starting = false;
+            if s.to_lock > 0 {
+                s.turn = Turn::Lockers;
+            }
+            CHANGED.notify_all();
+        }
+    }
 }
 
 /// A runner that answers from a script and records what it was asked.

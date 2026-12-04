@@ -1570,8 +1570,10 @@ mod tests {
             shell
         }
 
-        /// Another copy holds the lock, until the file is dropped.
-        fn hold_lock(&self) -> File {
+        /// Another copy holds the lock, until this is dropped, the file
+        /// first; no program starts meanwhile (run.rs, `forks`).
+        fn hold_lock(&self) -> (File, crate::run::forks::Locking) {
+            let forks = crate::run::forks::locking();
             let file = File::create(
                 self.d
                     .root
@@ -1579,7 +1581,7 @@ mod tests {
             )
             .unwrap();
             file.try_lock().unwrap();
-            file
+            (file, forks)
         }
     }
 
