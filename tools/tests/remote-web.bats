@@ -90,6 +90,10 @@ f=$T/rules
 touch "$f"
 case $1 in
     -L)
+        if [ -n "${FAKE_NO_LIST:-}" ]; then
+            echo "iptables: can't initialize iptables table \`filter'" >&2
+            exit 3
+        fi
         n=0
         while IFS= read -r l; do
             n=$((n + 1))
@@ -438,6 +442,15 @@ iptables -L INPUT -n --line-numbers" ]
     [[ "$output" == *"web-stop: no 8443 rule"* ]]
     [ ! -s "$T/rules" ]
     ! serving
+}
+
+@test "web stop fails when it cannot list INPUT, and gives no all-clear" {
+    installed
+    reject 192.168.86.0/24 >"$T/rules"
+    FAKE_NO_LIST=1 remote web stop
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"web-stop: FAILED to list INPUT"* ]]
+    [[ "$output" != *"no 8443 rule"* ]]
 }
 
 @test "web stop takes out a rule for any network on 8443, and no other" {

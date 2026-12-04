@@ -74,7 +74,12 @@ while [ $n -lt 10 ]; do
     iptables -D INPUT "$num" || break
     n=$((n + 1))
 done
-if iptables -L INPUT -n | grep -Eq "^REJECT .*tcp dpt:$PORT( |\$)"; then
+# A list that can't be read is no all-clear.
+rules=$(iptables -L INPUT -n) || {
+    echo "web-stop: FAILED to list INPUT" >&2
+    exit 1
+}
+if printf '%s\n' "$rules" | grep -Eq "^REJECT .*tcp dpt:$PORT( |\$)"; then
     echo "web-stop: FAILED to take out the $PORT rule" >&2
     exit 1
 fi
