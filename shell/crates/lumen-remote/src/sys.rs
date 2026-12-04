@@ -14,8 +14,9 @@
 //!   for the CPU's features. The auxiliary vector is read before the
 //!   `chroot`, since `/proc` is gone after it;
 //! * closing the descriptors a server inherited, before it opens its own;
-//! * for `lumen-remote start` and `stop` (`manage`): `setsid` for the
-//!   server they start, and `kill` for the servers they stop.
+//! * for `lumen-remote start` and `stop` (`manage`): SIGCHLD back to its
+//!   default, so their children's exits can be waited for, `setsid` for
+//!   the server they start, and `kill` for the servers they stop.
 
 use std::ffi::CString;
 use std::io;
@@ -187,6 +188,20 @@ pub fn close_inherited() {
     }
 }
 
+/// SIGCHLD back to its default. A parent that ran this with SIGCHLD
+/// ignored would have the kernel reap every child at once, so no wait
+/// could see an exit status: each iptables run would look failed, and the
+/// server just started would look gone.
+pub fn default_sigchld() -> io::Result<()> {
+    // SAFETY: signal takes an integer and SIG_DFL, a constant, not a
+    // handler; it touches no memory of ours. Called on the one thread,
+    // before any child is started.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// SIGTERM, or SIGKILL when `hard`, to one process.
 pub fn kill(pid: u32, hard: bool) -> io::Result<()> {
     let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?;
@@ -302,5 +317,55 @@ mod tests {
         assert!(kill(0, false).is_err());
         assert!(kill(1, true).is_err());
         assert!(kill(u32::MAX, false).is_err());
+    }
+
+    const IGNORED: &str = "LUMEN_TEST_SIGCHLD_IGNORED";
+
+    /// This test binary again, started with SIGCHLD ignored, to run
+    /// `waits_for_a_child_after_starting_with_sigchld_ignored` alone.
+    #[test]
+    fn sigchld_ignored_by_the_parent_is_put_back() {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "sys::tests::waits_for_a_child_after_starting_with_sigchld_ignored",
+                "--include-ignored",
+                "--test-threads=1",
+            ])
+            .env(IGNORED, "1");
+        // SAFETY: the closure runs in the child between fork and exec and
+        // calls only signal, which is async-signal-safe; an ignored signal
+        // stays ignored across exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let out = command.output().expect("runs the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by sigchld_ignored_by_the_parent_is_put_back"]
+    fn waits_for_a_child_after_starting_with_sigchld_ignored() {
+        if std::env::var_os(IGNORED).is_none() {
+            return;
+        }
+        // SAFETY: reads the disposition by setting the same one again;
+        // integers and a constant only.
+        let before = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        assert_eq!(before, libc::SIG_IGN, "started with SIGCHLD not ignored");
+        default_sigchld().expect("SIGCHLD back to its default");
+        let status = Command::new("/bin/true")
+            .status()
+            .expect("the child's exit can be waited for");
+        assert!(status.success());
     }
 }

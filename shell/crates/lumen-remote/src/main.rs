@@ -196,6 +196,10 @@ fn run(a: Args) -> Result<u8, String> {
 
 /// `start` or `stop`, on the TV, as root.
 fn as_root(what: &str, command: fn(&mut dyn manage::Os) -> u8) -> ExitCode {
+    if let Err(e) = sys::default_sigchld() {
+        eprintln!("lumen-remote {what}: SIGCHLD: {e}");
+        return ExitCode::from(1);
+    }
     if sys::euid() != 0 {
         eprintln!("lumen-remote {what}: root only");
         return ExitCode::from(1);
