@@ -364,9 +364,17 @@ plan is under "G2 on the TV".
   adds one `heartbeat.lumen.invalid` lookup a minute, which `tools/guard.sh
   log` leaves out of its summary. A line that can't be written
   (a full disk) is dropped and counted. It never leaves the TV unless
-  fetched over SSH (`tools/guard.sh log`, which also summarises it). Started
-  at every boot, it outlives a power-off, which is what the capture lacked.
-  tcpdump stays for addresses used without a lookup.
+  fetched over SSH: `tools/guard.sh log` copies both files into a new
+  dated folder, `tools/out/guard/YYYY-MM-DD` (then `.2`, `.3` the same
+  day), never over an earlier pull, and summarises every pull kept with
+  `tools/guard/lookups.py`. Pulls days apart overlap, so it matches them
+  as sequences, by where a rotation can leave them, and counts each line
+  once: two identical lines, a name asked twice in one second, count
+  twice, and lines only an older pull holds still count. It adds the
+  lookups per UTC day, with those logged as refused and those the rules
+  would block now. Started at every boot, the log outlives a power-off,
+  which is what the capture lacked. tcpdump stays for addresses used
+  without a lookup.
 - **Counts for the shell:** `/var/lib/lumen/guard/status`, plain `key value`
   lines rewritten whole every 10 s and when SIGTERM ends Guard: lookups,
   would-blocks, blocks and learned lookups since start and since local

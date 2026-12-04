@@ -726,6 +726,8 @@ case $1 in
         case $3 in *"${FAKE_TAMPER:-no such file}") echo tampered >>"$R$3" ;; esac ;;
     run)
         [ "$2" = /var/lib/webosbrew/init.d/lumen-guard ] && exit 0
+        # guard.sh log's listing of the log files, answered with other names.
+        case $2 in *'&& echo $f'*) [ -z "${FAKE_LOG_LIST:-}" ] || { printf '%s\n' "$FAKE_LOG_LIST"; exit 0; } ;; esac
         cmd=$(printf '%s\n' "$2" | on_tv)
         case $2 in
             *"${FAKE_BAD_SHA:-no such command}"*) sh -c "$cmd" | sed '1s/^[0-9a-f]*/0000/' ;;
@@ -849,19 +851,146 @@ guardctl() {
     [[ "${lines[1]}" == "script|"*"/profiles/privacy/guard-undo.sh|" ]]
 }
 
-@test "guard.sh log fetches both files and prints the names by count" {
+# This PC's day, for guard.sh log's folders: $FAKE_DAY.
+fake_day() {
+    REAL_DATE=$(command -v date)
+    export REAL_DATE FAKE_DAY="$1"
+    cat >"$T/bin/date" <<'EOF'
+#!/bin/sh
+if [ "$*" = +%Y-%m-%d ]; then echo "$FAKE_DAY"; else exec "$REAL_DATE" "$@"; fi
+EOF
+    chmod +x "$T/bin/date"
+}
+
+@test "guard.sh log fetches both files into a dated folder and prints the names by count" {
     fake_tv
+    fake_day 2026-12-04
     printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log.1"
     printf '1793318460 A www.netflix.com allow\n1793318461 A snu.lge.com would-block\n' \
         >"$R/var/lib/lumen/guard/lookups.log"
     guardctl log
     [ "$status" -eq 0 ]
-    cmp "$R/var/lib/lumen/guard/lookups.log" "$T/out/lookups.log"
-    cmp "$R/var/lib/lumen/guard/lookups.log.1" "$T/out/lookups.log.1"
+    cmp "$R/var/lib/lumen/guard/lookups.log" "$T/out/2026-12-04/lookups.log"
+    cmp "$R/var/lib/lumen/guard/lookups.log.1" "$T/out/2026-12-04/lookups.log.1"
+    [ "$(ls "$T/out" | tr '\n' ' ')" = "2026-12-04 " ]
+    [ "$(ls "$T/out/2026-12-04" | tr '\n' ' ')" = "lookups.log lookups.log.1 " ]
+    [[ "$output" == *"fetched lookups.log.1 lookups.log into $T/out/2026-12-04"* ]]
+    [[ "$output" == *"1 pull(s), 2 file(s): 3 lines read, 0 of them left out"* ]]
     [[ "$output" == *"3 lookups of 2 names"* ]]
     [[ "$output" == *"| www.netflix.com | 2 | A |"* ]]
     [[ "$output" == *"| snu.lge.com | 1 | A |"*"| would-block | block | required |"* ]]
     [[ "$output" == *"| allow | allow | allowlist |"* ]]
+    [[ "$output" == *"| 2026-10-30 | 3 | 2 | 1 | 1 |"* ]]
+}
+
+@test "guard.sh log keeps every pull, a second one the same day as .2, and counts each line once" {
+    fake_tv
+    fake_day 2026-12-04
+    g="$R/var/lib/lumen/guard"
+    printf '1793318400 A www.netflix.com allow\n' >"$g/lookups.log.1"
+    printf '1793318460 A www.netflix.com allow\n' >"$g/lookups.log"
+    guardctl log
+    [ "$status" -eq 0 ]
+    cp -R "$T/out/2026-12-04" "$T/first"
+    printf '1793318461 A snu.lge.com would-block\n' >>"$g/lookups.log"
+    guardctl log
+    [ "$status" -eq 0 ]
+    diff -r "$T/first" "$T/out/2026-12-04"
+    cmp "$g/lookups.log" "$T/out/2026-12-04.2/lookups.log"
+    cmp "$g/lookups.log.1" "$T/out/2026-12-04.2/lookups.log.1"
+    [[ "$output" == *"fetched lookups.log.1 lookups.log into $T/out/2026-12-04.2"* ]]
+    [[ "$output" == *"across the 2 pull(s) kept"* ]]
+    [[ "$output" == *"2 pull(s), 4 file(s): 5 lines read, 2 of them left out as overlap"* ]]
+    [[ "$output" == *"3 lookups of 2 names"* ]]
+    # A rotation, then a pull the next day: the first pull's lookups.log.1 is
+    # in no later pull, and still counts once.
+    mv "$g/lookups.log" "$g/lookups.log.1"
+    printf '1793404800 A www.netflix.com allow\n' >"$g/lookups.log"
+    FAKE_DAY=2026-12-05 guardctl log
+    [ "$status" -eq 0 ]
+    [ "$(ls "$T/out" | tr '\n' ' ')" = "2026-12-04 2026-12-04.2 2026-12-05 " ]
+    diff -r "$T/first" "$T/out/2026-12-04"
+    [[ "$output" == *"3 pull(s), 6 file(s): 8 lines read, 4 of them left out as overlap"* ]]
+    [[ "$output" == *"4 lookups of 2 names"* ]]
+    [[ "$output" == *"| www.netflix.com | 3 | A |"* ]]
+    [[ "$output" == *"| 2026-10-30 | 3 | 2 | 1 | 1 |"*"| 2026-10-31 | 1 | 1 | 0 | 0 |"* ]]
+}
+
+@test "guard.sh log goes after the day's highest suffix, and counts .10 after .9" {
+    fake_tv
+    fake_day 2026-12-04
+    a='1793318400 A a.example allow' b='1793318401 A b.example allow'
+    c='1793318402 A c.example allow' d='1793318403 A d.example allow'
+    mkdir -p "$T/out/2026-12-04" "$T/out/2026-12-04.9" "$T/out/2026-12-04.10"
+    printf '%s\n' "$a" >"$T/out/2026-12-04/lookups.log"
+    printf '%s\n' "$a" "$b" >"$T/out/2026-12-04.9/lookups.log"
+    printf '%s\n' "$a" "$b" "$c" >"$T/out/2026-12-04.10/lookups.log"
+    # Not pulls: left alone and not counted.
+    mkdir -p "$T/out/2026-12-04.x" "$T/out/notes"
+    printf '%s\n' "$d" >"$T/out/2026-12-04.x/lookups.log"
+    printf '%s\n' "$a" "$b" "$c" "$d" >"$R/var/lib/lumen/guard/lookups.log"
+    guardctl log
+    [ "$status" -eq 0 ]
+    cmp "$R/var/lib/lumen/guard/lookups.log" "$T/out/2026-12-04.11/lookups.log"
+    [ ! -e "$T/out/2026-12-04.2" ]
+    # Each pull is the one before and a line more: 1 + 2 + 3 + 4 read, 6 shared.
+    [[ "$output" == *"4 pull(s), 4 file(s): 10 lines read, 6 of them left out as overlap"* ]]
+    [[ "$output" == *"4 lookups of 4 names"* ]]
+}
+
+@test "guard.sh log refuses odd file names from the TV, and fetches and keeps nothing" {
+    fake_tv
+    fake_day 2026-12-04
+    mkdir -p "$T/out/2026-12-04"
+    echo kept >"$T/out/2026-12-04/lookups.log"
+    for list in '../../etc/passwd' 'lookups.log lookups.log.2' 'lookups.log;reboot' \
+        '/var/lib/lumen/guard/lookups.log' '.lookups.log'; do
+        : >"$CALLS"
+        FAKE_LOG_LIST="$list" guardctl log
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"unexpected file name from the TV"* ]]
+        not grep -q '^run|cat ' "$CALLS"
+        [ "$(ls -A "$T/out")" = 2026-12-04 ]
+        [ "$(ls -A "$T/out/2026-12-04")" = lookups.log ]
+        [ "$(cat "$T/out/2026-12-04/lookups.log")" = kept ]
+    done
+}
+
+@test "guard.sh log keeps nothing of a pull whose fetch fails" {
+    fake_tv
+    fake_day 2026-12-04
+    printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log.1"
+    # Listed, but gone by the time it is fetched.
+    FAKE_LOG_LIST='lookups.log.1 lookups.log' guardctl log
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not fetch /var/lib/lumen/guard/lookups.log; nothing kept from this pull"* ]]
+    [ -z "$(ls -A "$T/out")" ]
+}
+
+@test "guard.sh log says when this PC's date puts the new pull before an earlier one" {
+    fake_tv
+    fake_day 2026-12-04
+    mkdir -p "$T/out/2026-12-05"
+    printf '1793318400 A www.netflix.com allow\n' >"$T/out/2026-12-05/lookups.log"
+    printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log"
+    guardctl log
+    [ "$status" -eq 0 ]
+    [ -f "$T/out/2026-12-04/lookups.log" ]
+    [[ "$output" == *"this PC's date puts 2026-12-04 before a pull kept earlier"* ]]
+}
+
+@test "guard.sh log says when a pull from before the dated folders isn't counted" {
+    fake_tv
+    fake_day 2026-12-04
+    printf '1793318300 A old.example allow\n' >"$T/out.old"
+    mkdir -p "$T/out"
+    cp "$T/out.old" "$T/out/lookups.log"
+    printf '1793318400 A www.netflix.com allow\n' >"$R/var/lib/lumen/guard/lookups.log"
+    guardctl log
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"is a pull from before the dated folders, not counted"* ]]
+    [[ "$output" == *"1 lookups of 1 names"* ]]
+    cmp "$T/out.old" "$T/out/lookups.log"
 }
 
 @test "guard.sh log with no log on the TV says so" {
@@ -869,6 +998,7 @@ guardctl() {
     guardctl log
     [ "$status" -eq 1 ]
     [[ "$output" == *"no lookup log on the TV"* ]]
+    [ ! -e "$T/out" ]
 }
 
 @test "guard.sh status shows both hashes, Guard, resolv.conf and the mount, the rules and the status file" {
