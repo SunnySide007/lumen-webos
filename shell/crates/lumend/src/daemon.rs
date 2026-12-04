@@ -843,7 +843,12 @@ impl Daemon {
                     return;
                 }
                 if let Some(bus) = self.bus.clone() {
-                    let line = self.keeper.launch(bus.as_ref(), now, restart);
+                    let mut line = self.keeper.launch(bus.as_ref(), now, restart);
+                    // No event follows a boot start SAM refused: once more.
+                    if !restart && let Some(wait) = self.keeper.boot_retry() {
+                        line.push_str(&format!("; trying once more in {} s", wait.as_secs()));
+                        self.at(now + wait, Timer::ShellBoot);
+                    }
                     self.note("shell", line);
                 }
             }
@@ -1046,4 +1051,247 @@ pub fn run(root: Root, ready: impl FnOnce()) -> Result<std::convert::Infallible,
     }
     ready();
     daemon.run(&rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::fake::FakeBus;
+    use crate::keeper::BOOT_RETRY;
+    use crate::paths::HOLD_NAME;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    const HDMI: &str = "com.webos.app.hdmi3";
+
+    /// A daemon with the shell part alone on, its root a scratch folder and
+    /// SAM a fake that says what runs and what is in front. The boot start's
+    /// wiring as `run` drives it: `bus_up`, then each timer as its time
+    /// comes, and SAM's life events. Nothing reaches a bus or the TV.
+    struct Rig {
+        d: Daemon,
+        bus: Arc<FakeBus>,
+        base: PathBuf,
+        _rx: Receiver<Event>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn rig(tag: &str, running: &[&str], front: &str) -> Rig {
+        let base = crate::fsat::scratch(tag);
+        let root = Root::at(&base);
+        let dir = root.path(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = File::create(dir.join(LOCK_NAME)).unwrap();
+        let mut conf = Conf::default();
+        conf.set(Part::Shell, true);
+        let (tx, rx) = mpsc::channel();
+        let mut d = Daemon::new(root, conf, tx, lock);
+        d.parts.set(Part::Shell, State::On);
+        let bus = Arc::new(FakeBus::default());
+        let list: Vec<_> = running
+            .iter()
+            .map(|id| json!({"id": id, "processid": "900"}))
+            .collect();
+        bus.reply(
+            bus::RUNNING,
+            Ok(json!({"returnValue": true, "running": list})),
+        );
+        bus.reply(
+            bus::FOREGROUND,
+            Ok(json!({"returnValue": true, "appId": front})),
+        );
+        d.bus = Some(Arc::clone(&bus) as Arc<dyn Bus>);
+        Rig {
+            d,
+            bus,
+            base,
+            _rx: rx,
+        }
+    }
+
+    impl Rig {
+        /// The next timer, as if its time had come.
+        fn fire(&mut self) -> Option<Timer> {
+            let key = *self.d.timers.keys().next()?;
+            let timer = self.d.timers.remove(&key)?;
+            self.d.on_timer(timer.clone());
+            Some(timer)
+        }
+
+        /// When the boot starts are due.
+        fn boot_timers(&self) -> Vec<Instant> {
+            self.d
+                .timers
+                .iter()
+                .filter(|(_, t)| **t == Timer::ShellBoot)
+                .map(|((at, _), _)| *at)
+                .collect()
+        }
+
+        fn launches(&self) -> usize {
+            self.bus.calls_to(bus::LAUNCH).len()
+        }
+
+        /// The shell's last line, as the status file keeps it.
+        fn last_shell(&self) -> String {
+            self.d.last.get("shell").cloned().unwrap_or_default()
+        }
+
+        fn life(&mut self, app: &str, event: &str) {
+            self.d
+                .on_life(&json!({"returnValue": true, "appId": app, "event": event}));
+        }
+
+        fn hold_path(&self) -> PathBuf {
+            self.d.root.path(DIR).join(HOLD_NAME)
+        }
+
+        /// A tool's hold on the shell for `secs` more seconds.
+        fn hold(&self, secs: u64) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            std::fs::write(self.hold_path(), format!("{}\n", now + secs)).unwrap();
+            std::fs::set_permissions(self.hold_path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tools_hold_is_kept_from_bus_up_to_the_launch() {
+        let mut r = rig("boot-hold", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        r.hold(60);
+        let before = Instant::now();
+        r.d.bus_up();
+        assert!(r.bus.subs.lock().unwrap().iter().any(|s| s.0 == SUB_LIFE));
+        assert_eq!(
+            r.last_shell(),
+            "shell: an HDMI input is in front already; starting the shell hidden behind it"
+        );
+        let due = r.boot_timers();
+        assert_eq!(due.len(), 1);
+        assert!(due[0] <= Instant::now(), "due at once");
+        // Due, but a tool holds the shell closed: looked at again after it.
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.launches(), 0);
+        assert!(
+            r.last_shell()
+                .starts_with("shell: a tool holds it closed for "),
+            "{}",
+            r.last_shell()
+        );
+        let due = r.boot_timers();
+        assert_eq!(due.len(), 1);
+        assert!(due[0] >= before + Duration::from_secs(59));
+        // The hold gone, the start: hidden, once.
+        std::fs::remove_file(r.hold_path()).unwrap();
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(
+            r.bus.calls_to(bus::LAUNCH),
+            [json!({"id": APP_ID, "params": {"hidden": true, "platform": "wayland"}})]
+        );
+        assert_eq!(r.last_shell(), "shell: started after boot, hidden");
+        assert!(r.d.timers.is_empty());
+        let status = std::fs::read_to_string(r.d.root.path(DIR).join(STATUS_NAME)).unwrap();
+        assert!(
+            status.contains("last shell shell: started after boot, hidden\n"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn the_first_app_after_a_start_at_bus_up_launches_nothing_more() {
+        // Its event before the start is due: still one start.
+        let mut r = rig("boot-once", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        r.d.bus_up();
+        r.life(HDMI, "foreground");
+        assert_eq!(r.boot_timers().len(), 1);
+        while r.fire().is_some() {}
+        assert_eq!(r.launches(), 1);
+        // SAM's own events for that launch, then other apps: nothing more.
+        r.life(APP_ID, "launch");
+        r.life(APP_ID, "foreground");
+        r.life("netflix", "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 1);
+
+        // Its event after the start: nothing.
+        let mut r = rig("boot-once-after", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        r.d.bus_up();
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        r.life(HDMI, "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 1);
+    }
+
+    #[test]
+    fn a_shell_that_runs_is_left_alone_and_an_app_in_front_starts_it() {
+        // lumend started again while the shell ran hidden.
+        let mut r = rig("boot-running", &[HDMI, APP_ID], HDMI);
+        r.d.bus_up();
+        assert_eq!(r.last_shell(), "shell: runs already; no start after boot");
+        assert!(r.boot_timers().is_empty());
+        r.life(HDMI, "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 0);
+        assert_eq!(r.bus.uris(), [bus::RUNNING]);
+
+        // The same app in front, the shell not running: started now.
+        let mut r = rig("boot-now", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        r.d.bus_up();
+        assert_eq!(r.boot_timers().len(), 1);
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.launches(), 1);
+        assert_eq!(r.bus.uris(), [bus::RUNNING, bus::FOREGROUND, bus::LAUNCH]);
+    }
+
+    #[test]
+    fn a_refused_boot_start_is_tried_once_more_30_s_later() {
+        let refused =
+            json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"});
+        let mut r = rig("boot-retry", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(refused.clone()));
+        r.bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        r.d.bus_up();
+        let before = Instant::now();
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.launches(), 1);
+        let line = r.last_shell();
+        assert!(line.starts_with("shell: FAILED to start: "), "{line}");
+        assert!(line.ends_with("; trying once more in 30 s"), "{line}");
+        let due = r.boot_timers();
+        assert_eq!(due.len(), 1);
+        assert!(due[0] >= before + BOOT_RETRY);
+        assert_eq!(r.fire(), Some(Timer::ShellBoot));
+        assert_eq!(r.launches(), 2);
+        assert_eq!(r.last_shell(), "shell: started after boot, hidden");
+        assert!(r.d.timers.is_empty());
+
+        // Refused twice: the retry was the last.
+        let mut r = rig("boot-retry-twice", &[HDMI], HDMI);
+        r.bus.reply(bus::LAUNCH, Ok(refused));
+        r.d.bus_up();
+        while r.fire().is_some() {}
+        assert_eq!(r.launches(), 2);
+        let line = r.last_shell();
+        assert!(
+            line.starts_with("shell: FAILED to start: ") && !line.contains("once more"),
+            "{line}"
+        );
+        r.life(HDMI, "foreground");
+        assert!(r.d.timers.is_empty());
+        assert_eq!(r.launches(), 2);
+    }
 }

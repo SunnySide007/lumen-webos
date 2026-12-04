@@ -15,7 +15,10 @@
 //! shell is never launched again, since a second launch is a relaunch,
 //! which shows a hidden shell; a tool's hold is checked when the start is
 //! due (daemon.rs); and the start is hidden, so the app or input in front,
-//! a person's or boot's, keeps the screen.
+//! a person's or boot's, keeps the screen. A boot start SAM refuses is
+//! tried once more, `BOOT_RETRY` later: no event follows a refused launch.
+//! The log names no app in front, only what kind it is (`kind`), as
+//! daemon.rs logs SAM's events for Lumen and LG's Home alone.
 //!
 //! "Hidden" is the launch parameter lane L's shell reads (bus.rs): it starts
 //! and draws nothing until a Home press. A shell without that change would
@@ -33,6 +36,8 @@ use crate::paths::{APP_ID, LG_HOME};
 
 /// The latest the boot start waits for the first app.
 pub const BOOT_WAIT: Duration = Duration::from_secs(120);
+/// How long after a boot start SAM refused it is tried again, once.
+pub const BOOT_RETRY: Duration = Duration::from_secs(30);
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// A `leaving` this recent means a close was the shell's own.
 const LEAVING_GRACE: Duration = Duration::from_secs(15);
@@ -52,11 +57,21 @@ pub fn hold_left(text: &str, now_unix: u64) -> Option<Duration> {
     (!left.is_zero() && left <= MAX_HOLD).then_some(left)
 }
 
+/// What the log says of an app in front: its kind, never its id.
+fn kind(app: &str) -> &'static str {
+    if app.starts_with("com.webos.app.hdmi") {
+        "an HDMI input"
+    } else {
+        "an app"
+    }
+}
+
 /// What SAM said when lumend's bus came up, for the boot start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Boot {
-    /// This app, not LG's Home, is in front already: start now.
-    Now(String),
+    /// An app of this kind (`kind`), not LG's Home, is in front already:
+    /// start now.
+    Now(&'static str),
     /// The shell runs already: no boot start.
     Running,
     /// Wait for the first app's `foreground`, for this reason.
@@ -87,6 +102,10 @@ pub struct Keeper {
     leaving: Option<Instant>,
     restarts: VecDeque<Instant>,
     pub gave_up: bool,
+    /// SAM refused the last boot start.
+    refused: bool,
+    /// The boot start's one retry is spent.
+    retried: bool,
 }
 
 impl Keeper {
@@ -131,8 +150,8 @@ impl Keeper {
         }
         match bus::foreground(bus) {
             Ok(Some(app)) if app == APP_ID => self.seen_running(),
-            Ok(Some(app)) if app != LG_HOME => Boot::Now(crate::log::clean(&app)),
-            Ok(Some(app)) => Boot::Wait(format!("{} is in front", crate::log::clean(&app))),
+            Ok(Some(app)) if app != LG_HOME => Boot::Now(kind(&app)),
+            Ok(Some(_)) => Boot::Wait("LG's Home is in front".to_owned()),
             Ok(None) => Boot::Wait("nothing is in front".to_owned()),
             Err(e) => Boot::Wait(format!("the app in front: {e}")),
         }
@@ -226,10 +245,27 @@ impl Keeper {
                 // meantime would be a relaunch, which shows a hidden shell.
                 self.running = true;
                 self.awaited = true;
+                self.refused = false;
                 format!("shell: {what}, hidden")
             }
-            Err(e) => format!("shell: FAILED to start: {e}"),
+            Err(e) => {
+                self.refused = !restart;
+                format!("shell: FAILED to start: {e}")
+            }
         }
+    }
+
+    /// After a boot start SAM refused, the wait before its one retry, with
+    /// the start unmade, so the retry's timer launches and the first app's
+    /// `foreground` may bring it sooner. Nothing after any other launch, or
+    /// once the retry is spent.
+    pub fn boot_retry(&mut self) -> Option<Duration> {
+        if !std::mem::take(&mut self.refused) || self.retried {
+            return None;
+        }
+        self.retried = true;
+        self.started = false;
+        Some(BOOT_RETRY)
     }
 }
 
@@ -382,7 +418,7 @@ mod tests {
         assert_eq!(when, Some(now));
         assert_eq!(
             line,
-            "shell: com.webos.app.hdmi3 is in front already; starting the shell hidden behind it"
+            "shell: an HDMI input is in front already; starting the shell hidden behind it"
         );
         assert_eq!(bus.uris(), [bus::RUNNING, bus::FOREGROUND]);
         // The start is the daemon's timer's, which checks a tool's hold
@@ -431,7 +467,7 @@ mod tests {
         for (front, why) in [
             (
                 json!({"returnValue": true, "appId": LG_HOME}),
-                "com.webos.app.home is in front",
+                "LG's Home is in front",
             ),
             (
                 json!({"returnValue": true, "appId": ""}),
@@ -496,6 +532,69 @@ mod tests {
             "{line}"
         );
         assert!(!k.started);
+    }
+
+    #[test]
+    fn the_log_names_no_app_in_front() {
+        // The log and the status file's `last shell` say what kind of app
+        // is in front, never which: what a household watches is its own.
+        let t0 = Instant::now();
+        for (front, kind) in [
+            (HDMI, "an HDMI input"),
+            ("com.webos.app.hdmi1", "an HDMI input"),
+            ("netflix", "an app"),
+            ("youtube.leanback.v4", "an app"),
+        ] {
+            let bus = sam(&[front], json!({"returnValue": true, "appId": front}));
+            let (when, line) = Keeper::default().boot_start(&bus, t0, t0);
+            assert_eq!(when, Some(t0));
+            assert_eq!(
+                line,
+                format!("shell: {kind} is in front already; starting the shell hidden behind it")
+            );
+            assert!(!line.contains(front), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_refused_boot_start_is_tried_once_more() {
+        let refused =
+            json!({"returnValue": false, "errorCode": -101, "errorText": "Failed to launch"});
+        let now = Instant::now();
+        let mut k = Keeper::default();
+        let bus = FakeBus::default();
+        bus.reply(bus::LAUNCH, Ok(refused.clone()));
+        bus.reply(bus::LAUNCH, Ok(refused.clone()));
+        bus.reply(bus::LAUNCH, Ok(json!({"returnValue": true})));
+        assert!(
+            k.launch(&bus, now, false)
+                .starts_with("shell: FAILED to start: ")
+        );
+        assert!(!k.running());
+        // No event follows a refused launch, so the keeper asks for a retry,
+        // and the start is unmade: the first app's event may bring it sooner.
+        assert_eq!(k.boot_retry(), Some(BOOT_RETRY));
+        assert!(!k.started);
+        assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::BootLaunch);
+        assert_eq!(k.boot_retry(), None, "asked once per refusal");
+        // Refused again: no second retry.
+        assert!(k.launch(&bus, now, false).starts_with("shell: FAILED"));
+        assert_eq!(k.boot_retry(), None);
+        assert!(k.started);
+        assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::Nothing);
+
+        // A start that went through, or a refused restart, asks for none.
+        let mut k = Keeper::default();
+        assert_eq!(
+            k.launch(&bus, now, false),
+            "shell: started after boot, hidden"
+        );
+        assert_eq!(k.boot_retry(), None);
+        let bus = FakeBus::default();
+        bus.reply(bus::LAUNCH, Ok(refused));
+        let mut k = Keeper::default();
+        assert!(k.launch(&bus, now, true).starts_with("shell: FAILED"));
+        assert_eq!(k.boot_retry(), None);
     }
 
     #[test]
