@@ -5,6 +5,9 @@
 //!
 //! In order, before it reads anything from the network:
 //!
+//! 0. closes every descriptor above stderr it inherited (`sys::
+//!    close_inherited`), so none reaches the jail, the dropped user or
+//!    lumen-ctl;
 //! 1. reads its certificate, its key and the whole front-end into memory;
 //! 2. binds its port;
 //! 3. starts lumen-ctl as root, over a socket pair (its stdin and stdout);
@@ -132,6 +135,7 @@ fn start_ctl(a: &Args) -> Result<UnixStream, String> {
 }
 
 fn run(a: Args) -> Result<u8, String> {
+    sys::close_inherited();
     sys::read_auxv();
     let root = sys::euid() == 0;
     if root && a.no_drop {

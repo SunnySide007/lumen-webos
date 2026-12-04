@@ -13,6 +13,7 @@
 //! * `getauxval` for the TV build, whose glibc 2.12 lacks it; ring asks it
 //!   for the CPU's features. The auxiliary vector is read before the
 //!   `chroot`, since `/proc` is gone after it;
+//! * closing the descriptors a server inherited, before it opens its own;
 //! * for `lumen-remote start` and `stop` (`manage`): `setsid` for the
 //!   server they start, and `kill` for the servers they stop.
 
@@ -153,6 +154,36 @@ pub fn stop_signal() -> Option<&'static str> {
         libc::SIGTERM => Some("SIGTERM"),
         libc::SIGINT => Some("SIGINT"),
         _ => Some("a signal"),
+    }
+}
+
+/// Closes every descriptor above stderr that this process inherited. None
+/// is lumen-remote's, and a server started by hand would otherwise carry
+/// them through the chroot and the drop, to lumen-ctl too. Called first
+/// in `run`, on the one thread, while nothing in the process owns a
+/// descriptor above 2.
+pub fn close_inherited() {
+    let fds: Vec<libc::c_int> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(dir) => dir
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect(),
+        Err(_) => {
+            // SAFETY: sysconf takes an integer and touches no memory.
+            let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+            (3..max.clamp(1024, 65_536) as libc::c_int).collect()
+        }
+    };
+    // The listing's own descriptor is in `fds`, and closed already; closing
+    // it again fails with EBADF, as does any number that isn't open. With
+    // one thread, nothing opens a descriptor in between.
+    for fd in fds {
+        // SAFETY: close takes an integer. No File, socket or OwnedFd in this
+        // process holds a descriptor above 2 yet (see above), so none is
+        // closed under an owner that would use or close it later.
+        unsafe {
+            libc::close(fd);
+        }
     }
 }
 
