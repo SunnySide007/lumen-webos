@@ -23,6 +23,9 @@ pub const STANDIN: &str = "/var/lib/lumen/lumend/lumen-standin";
 pub const CONF_NAME: &str = "lumend.conf";
 pub const STATUS_NAME: &str = "status";
 pub const LOCK_NAME: &str = "lumend.pid";
+/// The `ports` part's note of the rules lumend added this boot (ports.rs),
+/// so `undo ports` finds one a program's port has moved away from.
+pub const PORTS_NAME: &str = "ports.rules";
 /// The icon copy's lock (icons.rs), an `flock` like the daemon's.
 pub const ICONS_LOCK_NAME: &str = "icons.lock";
 /// A tool's word that it closed the shell on purpose: the unix time until

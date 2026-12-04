@@ -7,11 +7,13 @@
 //! s1 on
 //! lg-home on
 //! sender acr2 on
+//! ports gateway on
 //! ```
 //!
-//! One switch a line: a part's name (`lumend_proto::Part`) or `sender
-//! <name>` (S2's stand-ins, each its own switch, from `senders::SENDERS`),
-//! then `on` or `off`. Blank lines and `#` comments are skipped; any other
+//! One switch a line: a part's name (`lumend_proto::Part`), `sender <name>`
+//! (S2's stand-ins, each its own switch, from `senders::SENDERS`) or `ports
+//! <group>` (S2's port rules, each group its own switch, from
+//! `ports::GROUPS`), then `on` or `off`. Blank lines and `#` comments are skipped; any other
 //! line is reported and ignored. The file is read only if it is a regular
 //! file root owns, writable by no one else, in root's own folder.
 
@@ -22,6 +24,7 @@ use lumend_proto::Part;
 
 use crate::fsat::{Dir, check_private, read_capped};
 use crate::paths::{CONF_NAME, DIR, Root};
+use crate::ports;
 use crate::senders::SENDERS;
 
 /// The largest settings file read.
@@ -32,6 +35,9 @@ pub struct Conf {
     parts: BTreeSet<Part>,
     /// The senders switched on, by their names in `SENDERS`.
     pub senders: BTreeSet<&'static str>,
+    /// The `ports` part's groups switched on, by their names in
+    /// `ports::GROUPS`; the part runs while one is.
+    pub ports: BTreeSet<&'static str>,
 }
 
 impl Conf {
@@ -66,6 +72,11 @@ impl Conf {
                 }
             };
             match words.as_slice() {
+                ["ports", _] => warnings.push(format!(
+                    "line {}: ports takes a group ({}), as in `ports gateway on`",
+                    n + 1,
+                    ports::names()
+                )),
                 [name, _] => match Part::from_name(name) {
                     Some(part) => conf.set(part, on),
                     None => warnings.push(format!("line {}: no part named {name}", n + 1)),
@@ -79,6 +90,16 @@ impl Conf {
                         }
                     }
                     None => warnings.push(format!("line {}: no sender named {name}", n + 1)),
+                },
+                ["ports", name, _] => match ports::group(name) {
+                    Some(group) => {
+                        if on {
+                            conf.ports.insert(group.name);
+                        } else {
+                            conf.ports.remove(group.name);
+                        }
+                    }
+                    None => warnings.push(format!("line {}: no ports group named {name}", n + 1)),
                 },
                 _ => warnings.push(format!("line {}: not a switch", n + 1)),
             }
@@ -135,6 +156,14 @@ impl Conf {
                 if on { "on" } else { "off" }
             ));
         }
+        for g in ports::GROUPS {
+            let on = self.ports.contains(g.name);
+            words.push(format!(
+                "ports:{}={}",
+                g.name,
+                if on { "on" } else { "off" }
+            ));
+        }
         words.join(" ")
     }
 }
@@ -149,6 +178,30 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(Part::ALL.iter().all(|p| !conf.on(*p)));
         assert!(conf.senders.is_empty());
+        assert!(conf.ports.is_empty());
+        assert!(
+            conf.describe()
+                .ends_with("ports:gateway=off ports:airplay=off ports:homekit=off ports:dlna=off")
+        );
+    }
+
+    #[test]
+    fn reads_each_ports_group_as_its_own_switch() {
+        let text = "ports gateway on\nports homekit on\nports homekit off\nports dlna on\n\
+                    ports telnet on\nports on\nports gateway maybe\n";
+        let (conf, warnings) = Conf::parse(text);
+        assert_eq!(
+            conf.ports.iter().copied().collect::<Vec<_>>(),
+            ["dlna", "gateway"]
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("no ports group named telnet"));
+        assert!(warnings[1].contains("ports takes a group (gateway airplay homekit dlna)"));
+        assert!(warnings[2].contains("ends in neither on nor off"));
+        assert!(
+            conf.describe()
+                .contains("ports:gateway=on ports:airplay=off ports:homekit=off ports:dlna=on")
+        );
     }
 
     #[test]

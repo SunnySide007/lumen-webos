@@ -143,6 +143,7 @@ wait_for() {
     [ "$status" -eq 0 ]
     grep -qx "lumend stop" "$CALLS"
     grep -qx "lumend undo senders" "$CALLS"
+    grep -qx "lumend undo ports" "$CALLS"
     grep -qx "lumend undo link" "$CALLS"
     [ ! -e "$T/initd/lumend" ] && [ -f "$T/initd/lumen-home" ]
     [ ! -e "$T/lumen/lumend" ] && [ ! -e "$T/lumen/log/lumend.log" ]
@@ -172,4 +173,69 @@ wait_for() {
     run "$LUMEND_SH" role install applications
     [ "$status" -eq 0 ]
     grep -q "LUMEND_GROUPS='applications'" "$T/out/role-install.sh"
+}
+
+@test "lumend.sh checks the ports part's groups before it reaches the TV" {
+    printf '#!/bin/sh\necho "tv $*" >>"$CALLS"\n' >"$T/bin/tv.sh"
+    chmod 755 "$T/bin/tv.sh"
+    export LUMEN_TV_SH="$T/bin/tv.sh" LUMEN_LUMEND_OUT="$T/out"
+    run "$LUMEND_SH" try ports:telnet
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" try ports:gateway 'reboot'
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" try ports:
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" try ports
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" try ports 'gateway;reboot'
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" try ports '*'
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" conf on ports:telnet
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" conf on ports
+    [ "$status" -eq 1 ]
+    run "$LUMEND_SH" undo ports:gateway
+    [ "$status" -eq 1 ]
+    [ ! -s "$CALLS" ]
+    run "$LUMEND_SH" try ports:gateway ports:homekit
+    [ "$status" -eq 0 ]
+    grep -qx "tv run /var/lib/lumen/lumend/lumend try ports gateway homekit" "$CALLS"
+    run "$LUMEND_SH" try ports dlna
+    [ "$status" -eq 0 ]
+    grep -qx "tv run /var/lib/lumen/lumend/lumend try ports dlna" "$CALLS"
+    run "$LUMEND_SH" undo ports
+    [ "$status" -eq 0 ]
+    grep -qx "tv run /var/lib/lumen/lumend/lumend undo ports" "$CALLS"
+}
+
+@test "lumend.sh conf switches each ports group on its own, every one off unless named" {
+    # A TV that keeps lumend.conf, and checks what was pushed.
+    cat >"$T/bin/tv.sh" <<'EOF'
+#!/bin/sh
+echo "tv $*" >>"$CALLS"
+case $1 in
+    push) cp "$2" "$T/pushed" ;;
+    run)
+        case $2 in
+            cat*) cat "$T/tvconf" 2>/dev/null; true ;;
+            *sha256sum*) cp "$T/pushed" "$T/tvconf" && sha256sum <"$T/tvconf" | cut -d' ' -f1 ;;
+        esac
+        ;;
+esac
+EOF
+    chmod 755 "$T/bin/tv.sh"
+    export LUMEN_TV_SH="$T/bin/tv.sh" LUMEN_LUMEND_OUT="$T/out"
+    printf 's1 on\nports dlna on\n' >"$T/tvconf"
+    run "$LUMEND_SH" conf on ports:gateway
+    [ "$status" -eq 0 ]
+    for line in "s1 on" "ports gateway on" "ports airplay off" "ports homekit off" "ports dlna on"; do
+        grep -qx "$line" "$T/tvconf"
+    done
+    run "$LUMEND_SH" conf off ports:dlna ports:gateway
+    [ "$status" -eq 0 ]
+    grep -qx "ports dlna off" "$T/tvconf"
+    grep -qx "ports gateway off" "$T/tvconf"
+    grep -qx "s1 on" "$T/tvconf"
+    [ "$(grep -c '^ports ' "$T/tvconf")" -eq 4 ]
 }

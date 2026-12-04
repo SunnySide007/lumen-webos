@@ -5,11 +5,12 @@
 #
 # In order: the door (so no boot starts lumend) and the hooks it retired put
 # back; the daemon stopped; its RAM changes undone by its own `undo`: the
-# stand-ins unmounted, so LG's programs show again, and the socket out of
-# Lumen's jail; its luna role; /var/lib/lumen/lumend and its log. What S1
-# stopped stays stopped until the next boot, as the old hook's did. If the
-# binary is gone, a stand-in still mounted over a sender's program is
-# unmounted here. Safe to run twice. busybox sh.
+# stand-ins unmounted, so LG's programs show again, the ports part's INPUT
+# rules taken out (a `try`'s too), and the socket out of Lumen's jail; its
+# luna role; /var/lib/lumen/lumend and its log. What S1 stopped stays
+# stopped until the next boot, as the old hook's did. If the binary is gone,
+# a stand-in still mounted over a sender's program is unmounted here, and
+# the ports part's rules go at the next boot. Safe to run twice. busybox sh.
 set -u
 
 DIR=/var/lib/lumen/lumend
@@ -33,9 +34,10 @@ done
 if [ -f $BIN ] && [ ! -L $BIN ]; then
     $BIN stop || failed=1
     $BIN undo senders || failed=1
+    $BIN undo ports || failed=1
     $BIN undo link || failed=1
 else
-    echo "no $BIN to stop or undo with"
+    echo "no $BIN to stop or undo with; any rule of the ports part goes at the next boot"
 fi
 for p in $PROGRAMS; do
     if grep -q " $p " /proc/mounts; then
