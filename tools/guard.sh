@@ -23,9 +23,14 @@
 #                            remove the nat rules and stop Guard
 #                            (profiles/privacy/guard-undo.sh). The log stays in
 #                            /var/lib/lumen/guard/ for `log`
-#   tools/guard.sh log       copy lookups.log* to tools/out/guard/ and print the
-#                            names by count, with what Guard logged and what
-#                            this checkout's rules decide now
+#   tools/guard.sh log       copy lookups.log* to a new folder of its own,
+#                            tools/out/guard/YYYY-MM-DD (this PC's date, but
+#                            never before the latest pull kept; then .2, .3
+#                            for later pulls that day), keeping every earlier
+#                            pull, and print the names by count over all the
+#                            pulls kept, each log line counted once, with what
+#                            Guard logged and what this checkout's rules
+#                            decide now, then the lookups per day (UTC)
 #
 # The owner's controls; a running Guard reads each within a second:
 #
@@ -220,33 +225,120 @@ cmd_remove() {
     "$TV" script "$UNDO" </dev/null
 }
 
-# Names come from the TV; only the two log names become local paths.
-cmd_log() {
-    list=$("$TV" run "cd $DIR 2>/dev/null && for f in lookups.log.1 lookups.log; do [ -f \$f ] && echo \$f; done; true" </dev/null)
-    [ -n "$list" ] || die "no lookup log on the TV in $DIR"
-    mkdir -p "$OUT"
-    rm -f "$OUT/lookups.log" "$OUT/lookups.log.1"
-    files=
-    for name in $list; do
-        case $name in
-            lookups.log | lookups.log.1) ;;
-            *) die "unexpected file name from the TV: $name" ;;
+# The latest pull `log` kept in $OUT, by its name: the latest day, then the
+# highest number that day. lookups.py counts the pulls in this same order.
+latest_pull() {
+    for d in "$OUT"/*; do
+        [ -d "$d" ] || continue
+        p=${d##*/}
+        case $p in
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].[1-9]*)
+                case ${p#*.} in *[!0-9]*) continue ;; esac
+                ;;
+            *) continue ;;
         esac
-        "$TV" run "cat $DIR/$name" </dev/null >"$OUT/$name"
-        files="$files $OUT/$name"
+        echo "$p"
+    done | LC_ALL=C sort -t. -k1,1 -k2,2n | tail -n 1
+}
+
+# The log files on the TV, a line each: name, inode and size. The B9's
+# busybox ls has -i and -n (guard-apply.sh reads inodes so).
+log_state() {
+    "$TV" run "cd $DIR 2>/dev/null || exit 0; for f in lookups.log.1 lookups.log; do [ -f \$f ] || continue; set -- \$(ls -lni \$f); echo \"\$f \$1 \$6\"; done" </dev/null
+}
+
+# Names come from the TV: only the two log names, with their numbers, pass.
+check_state() {
+    bad=$(printf '%s\n' "$1" | grep -vxE 'lookups\.log(\.1)? [0-9]+ [0-9]+' | head -n 1)
+    [ -z "$bad" ] || die "unexpected file name from the TV: $bad"
+}
+
+# What a rotation changes: each file's inode, and lookups.log.1's size.
+# lookups.log grows as Guard writes, and a copy that ends sooner is whole.
+rotation_mark() {
+    printf '%s\n' "$1" | awk '$1 == "lookups.log" { print $1, $2; next } { print }'
+}
+
+# Removes the folder of a pull cut short, and what it holds: only this run's.
+drop_pull() {
+    rm -f "$pull/lookups.log.1.part" "$pull/lookups.log.part" "$pull/lookups.log.1" "$pull/lookups.log"
+    rmdir "$pull" 2>/dev/null || true
+}
+
+# Each pull goes to a folder of its own, after every earlier one, and never
+# touches one, so lookups.py can count every line once across them.
+cmd_log() {
+    state=$(log_state)
+    [ -n "$state" ] || die "no lookup log on the TV in $DIR"
+    check_state "$state"
+    day=$(date +%Y-%m-%d)
+    case $day in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *) die "no date from date: $day" ;;
+    esac
+    mkdir -p "$OUT"
+    # Never before the latest pull kept, or it would be counted against the
+    # wrong pulls: a clock that once ran ahead named that one.
+    latest=$(latest_pull)
+    if [ -n "$latest" ] && [ "$(echo "$day" | sed 's/-//g')" -lt "$(echo "${latest%%.*}" | sed 's/-//g')" ]; then
+        echo "this PC's date, $day, is before the latest pull kept, $latest: this pull goes after it, under ${latest%%.*}" >&2
+        day=${latest%%.*}
+    fi
+    # After the day's highest number, so the folders sort as the pulls came.
+    case $latest in
+        "$day".*) n=$((${latest#*.} + 1)) ;;
+        "$day") n=2 ;;
+        *) n=1 ;;
+    esac
+    # mkdir, not mkdir -p: it fails on a folder already there.
+    while :; do
+        if [ "$n" -eq 1 ]; then pull=$OUT/$day; else pull=$OUT/$day.$n; fi
+        mkdir "$pull" 2>/dev/null && break
+        [ -e "$pull" ] || die "could not make $pull"
+        n=$((n + 1))
     done
-    echo "fetched$files" >&2
+    # Until both files are in, a failure or an interrupt keeps nothing of
+    # this pull.
+    trap drop_pull EXIT
+    trap 'exit 1' INT TERM HUP
+    # Each file whole under a name lookups.py doesn't read. A rotation between
+    # the listing and the last copy would leave the old lookups.log.1 beside
+    # the new lookups.log, the file between them missing: then fetch again.
+    tries=1
+    while :; do
+        list=$(printf '%s\n' "$state" | cut -d' ' -f1)
+        for name in $list; do
+            "$TV" run "cat $DIR/$name" </dev/null >"$pull/$name.part" ||
+                die "could not fetch $DIR/$name; nothing kept from this pull"
+        done
+        after=$(log_state) || die "could not list $DIR again; nothing kept from this pull"
+        [ -n "$after" ] || die "no lookup log on the TV in $DIR any more; nothing kept from this pull"
+        check_state "$after"
+        [ "$(rotation_mark "$state")" != "$(rotation_mark "$after")" ] || break
+        rm -f "$pull/lookups.log.1.part" "$pull/lookups.log.part"
+        [ "$tries" -lt 3 ] || die "Guard's log rotated during each of $tries fetches; nothing kept from this pull"
+        echo "Guard's log rotated during the fetch; fetching it again" >&2
+        tries=$((tries + 1))
+        state=$after
+    done
+    got=
+    for name in $list; do
+        mv "$pull/$name.part" "$pull/$name"
+        got="$got $name"
+    done
+    trap - EXIT INT TERM HUP
+    echo "fetched$got into $pull" >&2
+    echo "counting each line once across the pulls kept in $OUT" >&2
     if py=$(python_cmd); then
         if [ -f "$OWNER" ]; then
-            # shellcheck disable=SC2086 # one word per file
-            "$py" -I "$ROOT/tools/guard/lookups.py" $files --owner "$OWNER"
+            "$py" -I "$ROOT/tools/guard/lookups.py" "$OUT" --owner "$OWNER"
         else
-            # shellcheck disable=SC2086 # one word per file
-            "$py" -I "$ROOT/tools/guard/lookups.py" $files
+            "$py" -I "$ROOT/tools/guard/lookups.py" "$OUT"
         fi
     else
         echo "no Python 3 here; summarise with:" >&2
-        echo "tools/dev.sh python3 -I tools/guard/lookups.py tools/out/guard/lookups.log*" >&2
+        echo "tools/dev.sh python3 -I tools/guard/lookups.py ${OUT#"$ROOT"/}" >&2
     fi
 }
 
