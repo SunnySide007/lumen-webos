@@ -112,7 +112,6 @@ ipk: check-trial build-tv
 	rm -rf dist/stage
 	mkdir -p $(STAGE)
 	install -m 0755 $(BIN) $(STAGE)/lumen-shell
-	install -m 0755 packaging/shell/lumen-icons.sh packaging/shell/lumen-privacy-read.sh $(STAGE)/
 	install -m 0644 packaging/shell/icon80.png packaging/shell/icon130.png $(STAGE)/
 	install -m 0644 shell/assets/fonts/Inter-LICENSE.txt $(STAGE)/
 	mkdir -p $(STAGE)/art
@@ -150,7 +149,7 @@ lint:
 	cd shell && cargo fmt --all --check
 	cd shell && cargo clippy --workspace --all-targets -- -D warnings
 	cd shell && cargo clippy --workspace --release --target $(TARGET) --all-targets -- -D warnings
-	shellcheck tools/*.sh tools/bench/*.sh tools/bench/tv/*.sh tools/recon/*.sh tools/backup/*.sh tools/capture/*.sh tools/handoff/*.sh tools/remote/*.sh remote/ui/e2e/*.sh profiles/glasshouse/*.sh profiles/privacy/*.sh profiles/remote/*.sh profiles/lumend/*.sh profiles/lumend/lumend profiles/privacy/lumen-privacy profiles/privacy/lumen-guard takeover/*.sh takeover/lumen-home packaging/shell/*.sh .githooks/pre-push
+	shellcheck tools/*.sh tools/bench/*.sh tools/bench/tv/*.sh tools/recon/*.sh tools/backup/*.sh tools/capture/*.sh tools/handoff/*.sh tools/remote/*.sh remote/ui/e2e/*.sh profiles/glasshouse/*.sh profiles/privacy/*.sh profiles/remote/*.sh profiles/lumend/*.sh profiles/lumend/lumend profiles/privacy/lumen-privacy profiles/privacy/lumen-guard takeover/*.sh takeover/lumen-home .githooks/pre-push
 
 # Every crate in Cargo.lock under a license Lumen's GPL-3.0-or-later can meet,
 # and every direct dependency named in THIRD-PARTY.md (tools/licenses.py).

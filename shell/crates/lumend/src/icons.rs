@@ -1,11 +1,14 @@
 //! LG's app and input icons copied into Lumen's own folder, where the
-//! shell's jail can read them: `packaging/shell/lumen-icons.sh` (docs/specs/icons.md)
-//! ported to Rust, so root no longer runs a script from `/media/developer`,
-//! which LG's developer mode makes 0777 at every boot (b9.md, "Platform").
+//! shell's jail can read them (docs/specs/icons.md). It was a script in
+//! Lumen's folder, `lumen-icons.sh`, that the shell had Homebrew Channel
+//! run as root; root no longer runs anything from `/media/developer`, which
+//! LG's developer mode makes 0777 at every boot (b9.md, "Platform").
 //!
-//! It makes every check the script makes, in the same order, and keeps the
-//! copy's layout (`lg-icons/` mirrors each icon's absolute path, with
-//! `.sum` and `status`), so the shell reads it unchanged:
+//! lumend copies when the bus comes up, when the shell asks, and when its
+//! file-mode walk finds no copy (an install takes it away); `lumend icons`
+//! copies at once. It makes every check the script made, in the same order,
+//! and keeps the copy's layout (`lg-icons/` mirrors each icon's absolute
+//! path, with `.sum` and `status`), so the shell reads it unchanged:
 //!
 //! 1. The three shared folders the IPK sets (`/media/developer/apps/usr`,
 //!    `usr/palm`, `usr/palm/applications`) and Lumen's own are real
@@ -13,9 +16,9 @@
 //!    name at a time with no link followed, and Lumen's folder is held open
 //!    from then on: every write is relative to it.
 //! 2. The lock is the script's: `lg-icons.lock`, a link to the holder's
-//!    pid, stale unless that pid's command line names `lumen-icons.sh` or
-//!    lumend, so the two never copy at once while the old shell still runs
-//!    the script.
+//!    pid, stale unless that pid is lumend's (its command line names it,
+//!    and on the TV it runs lumend's binary), so the daemon and a
+//!    `lumend icons` never copy at once.
 //! 3. A copy cut off between the swap's two renames is put back.
 //! 4. `listLaunchPoints`, asked by lumend itself, at most 4 MB, with
 //!    `returnValue: true`.
@@ -297,15 +300,34 @@ fn pin(root: &Root, me: u32) -> Result<Dir, String> {
     Ok(app)
 }
 
-/// Whether `pid` is a run of the script or of lumend, by its command line.
-fn holder_alive(pid: &str) -> bool {
+/// Whether Lumen's folder holds a copy, whole or cut off mid-swap: the
+/// walk's copy starts only without one.
+pub fn has_copy(root: &Root) -> Result<bool, String> {
+    let app = pin(root, crate::sys::os::euid())?;
+    for name in [OUT, OLD] {
+        let meta = app.stat_opt(OsStr::new(name)).map_err(|e| e.to_string())?;
+        if meta.is_some_and(|m| m.is_dir()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `pid` is a run of lumend: its command line names lumend's
+/// binary and, on the TV, it runs it.
+fn holder_alive(root: &Root, pid: &str) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
+    let named = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
         let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-        line.contains("lumen-icons.sh") || line.contains("lumend/lumend")
-    })
+        line.contains("lumend/lumend")
+    });
+    named
+        && (!root.is_tv()
+            || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+                exe.to_string_lossy().trim_end_matches(" (deleted)") == crate::paths::BIN
+            }))
 }
 
 /// The script's lock, held until dropped.
@@ -322,7 +344,7 @@ impl<'a> Lock<'a> {
     }
 
     /// The lock, or `None` while another run holds it.
-    fn take(app: &'a Dir) -> Result<Option<Self>, Failure> {
+    fn take(app: &'a Dir, root: &Root) -> Result<Option<Self>, Failure> {
         let name = OsStr::new(LOCK);
         let pid = std::process::id().to_string();
         // A folder in its place would take the link inside it.
@@ -333,7 +355,7 @@ impl<'a> Lock<'a> {
             return Ok(Some(Self { app, pid }));
         }
         let holder = Self::holder(app).unwrap_or_default();
-        if holder_alive(&holder) {
+        if holder_alive(root, &holder) {
             return Ok(None);
         }
         // Only the stale lock: another run may have just taken it over.
@@ -462,7 +484,7 @@ pub fn copy(root: &Root, bus: &dyn Bus) -> Result<Icons, Failure> {
         return Err(folders("not root"));
     }
     let app = pin(root, me).map_err(folders)?;
-    let Some(_lock) = Lock::take(&app)? else {
+    let Some(_lock) = Lock::take(&app, root)? else {
         return Ok(Icons::Busy);
     };
     let result = copy_locked(root, bus, &app, me);
@@ -539,6 +561,7 @@ pub fn describe(result: &Result<Icons, Failure>) -> String {
         }
         Ok(Icons::Unchanged) => "icons: unchanged".to_owned(),
         Ok(Icons::Busy) => "icons: busy (another copy runs)".to_owned(),
+        Ok(Icons::Recent) => "icons: not made (one ended moments ago)".to_owned(),
         Ok(Icons::Off) => "icons: off".to_owned(),
         Ok(Icons::Failed(f)) | Err((f, _)) => {
             let why = result.as_ref().err().map_or("", |(_, w)| w.as_str());
@@ -942,9 +965,22 @@ mod tests {
             std::fs::symlink_metadata(tv.app().join(LOCK)).is_err(),
             "released"
         );
-        // A pid that is a run of the script: a child whose command line names it.
-        let Ok(mut child) = std::process::Command::new("/bin/sh")
+        // The script the lock was made for is gone: a run of it no longer
+        // holds the lock.
+        let Ok(mut script) = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5", "lumen-icons.sh"])
+            .spawn()
+        else {
+            return;
+        };
+        std::os::unix::fs::symlink(script.id().to_string(), tv.app().join(LOCK)).unwrap();
+        let taken = tv.run();
+        let _ = script.kill();
+        let _ = script.wait();
+        assert!(taken.is_ok(), "{taken:?}");
+        // A pid that is a run of lumend: a child whose command line names it.
+        let Ok(mut child) = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5", crate::paths::BIN])
             .spawn()
         else {
             return;
@@ -957,6 +993,24 @@ mod tests {
             std::fs::symlink_metadata(tv.app().join(LOCK)).is_ok(),
             "not ours to remove"
         );
+    }
+
+    #[test]
+    fn a_copy_is_there_whole_or_cut_off_mid_swap_and_nothing_else_is_one() {
+        let tv = Tv::new();
+        assert_eq!(has_copy(&tv.root), Ok(false));
+        std::fs::write(tv.app().join(OUT), "a file, not a copy").unwrap();
+        std::fs::create_dir(tv.app().join(NEW)).unwrap();
+        assert_eq!(has_copy(&tv.root), Ok(false));
+        std::fs::remove_file(tv.app().join(OUT)).unwrap();
+        std::fs::create_dir(tv.app().join(OLD)).unwrap();
+        assert_eq!(has_copy(&tv.root), Ok(true));
+        std::fs::remove_dir(tv.app().join(OLD)).unwrap();
+        tv.run().unwrap();
+        assert_eq!(has_copy(&tv.root), Ok(true));
+        // Lumen's folder failing its check is no answer at all.
+        std::fs::set_permissions(tv.app(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(has_copy(&tv.root).is_err());
     }
 
     #[test]

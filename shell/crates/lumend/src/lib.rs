@@ -13,7 +13,8 @@
 //! * `modes`: Lumen's folder made root's alone after LG's devmode job;
 //! * `shell`: the shell started and kept (decision 15);
 //! * `screen-off`: LG's Screen Off at the shell's request (decision 16);
-//! * `link`: the shell's socket, in its jail.
+//! * `link`: the shell's socket, in its jail. Its `status` carries what the
+//!   Privacy panel shows, which lumend reads itself (`privacy`).
 //!
 //! No network socket: clippy refuses std's network types and libc's raw
 //! sockets in this crate (clippy.toml). All `unsafe` is in `sys`.
@@ -32,6 +33,7 @@ pub mod link;
 pub mod log;
 pub mod modes;
 pub mod paths;
+pub mod privacy;
 pub mod run;
 pub mod s1;
 pub mod senders;

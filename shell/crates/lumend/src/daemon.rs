@@ -7,10 +7,15 @@
 //! * `luna`: the bus thread's subscription messages (SAM's life events, the
 //!   hub's word on the held-down senders);
 //! * `link-accept` and `link-read`: the shell's connection and requests;
-//! * `icons`: one icon copy at a time.
+//! * `icons`: one icon copy at a time;
+//! * `privacy`: one read at a time of what the shell's Privacy panel shows.
 //!
 //! Each part starts only if lumend.conf switches it on. A part that fails
 //! says so in the log and the status file and stops; the others go on.
+//!
+//! The icon copy runs when the bus comes up, at the shell's `icons` (one in
+//! `ICONS_ASK_GAP` at most), and when the file-mode walk finds Lumen's
+//! folder without one, as an install leaves it (`AutoIcons` paces those).
 //!
 //! The kill switch (`/var/luna/preferences/lumen_disable`) is watched: when
 //! it appears lumend takes its stand-ins away and its socket out of the jail,
@@ -25,10 +30,11 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lumend_proto::{
-    Icons, IconsFault, Part, Parts, Refusal, Reply, Request, ScreenOff, State, VERSION,
+    Icons, IconsFault, Part, Parts, Privacy, Refusal, Reply, Request, ScreenOff, State, Status,
+    VERSION,
 };
 use serde_json::Value;
 
@@ -44,7 +50,7 @@ use crate::paths::{
 use crate::run::{Runner, Spawn};
 use crate::senders::{self, SENDERS, System, Tv};
 use crate::sys::inotify::{self, Inotify};
-use crate::{icons, modes, s1, say};
+use crate::{icons, modes, privacy, s1, say};
 
 /// Subscription ids: SAM's life events, then one per sender.
 const SUB_LIFE: u32 = 1;
@@ -58,6 +64,14 @@ const BUS_TRIES: u32 = 24;
 const RESUBSCRIBE: Duration = Duration::from_secs(30);
 /// Requests the shell may make in ten seconds.
 const MAX_REQUESTS: usize = 20;
+/// Requests of one kind that may wait for the same slow answer (a copy, a
+/// Privacy read); one more is too fast.
+const MAX_WAITING: usize = 4;
+/// The least time between the end of one icon copy and a copy the shell's
+/// `icons` starts: inside it the shell hears `icons recent`.
+const ICONS_ASK_GAP: Duration = Duration::from_secs(30);
+/// How long a Privacy read answers `status` before another is made.
+const PRIVACY_FRESH: Duration = Duration::from_secs(5);
 const SCREEN_OFF_GAP: Duration = Duration::from_secs(60);
 /// How many times a sender's stand-in is mounted again in one run.
 const MAX_REMOUNTS: u32 = 3;
@@ -77,6 +91,7 @@ pub enum Event {
     Luna(u32, Result<Value, String>),
     Link(LinkEvent),
     IconsDone(Result<Icons, (IconsFault, String)>),
+    PrivacyDone(Privacy),
 }
 
 impl From<LinkEvent> for Event {
@@ -97,6 +112,64 @@ enum Timer {
     SenderKill(usize),
     BusRetry,
     Resubscribe(u32),
+    /// The walk's copy, once its pace allows another.
+    IconsAuto,
+}
+
+/// When the walk may start an icon copy of its own: at once the first time,
+/// and whenever the last one it started left a copy (an install took that
+/// away), then less and less often while they fail. A copy changes Lumen's
+/// folder, which wakes the walk again, so without this a copy that can't be
+/// made would be tried in a loop.
+#[derive(Debug, Default)]
+struct AutoIcons {
+    /// When it last started one.
+    last: Option<Instant>,
+    /// How many it started in a row that left no copy.
+    fails: u32,
+}
+
+impl AutoIcons {
+    /// The least time between two, while they work.
+    const MIN_GAP: Duration = Duration::from_secs(10);
+    /// After the first failure; it doubles with each one after.
+    const BACKOFF: Duration = Duration::from_secs(60);
+    const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+    fn gap(&self) -> Duration {
+        match self.fails {
+            0 => Self::MIN_GAP,
+            n => Self::BACKOFF
+                .saturating_mul(1 << (n - 1).min(16))
+                .min(Self::MAX_BACKOFF),
+        }
+    }
+
+    /// `Ok` if one may start at `now`; else when one may.
+    fn may_start(&self, now: Instant) -> Result<(), Instant> {
+        match self.last {
+            Some(last) if now < last + self.gap() => Err(last + self.gap()),
+            _ => Ok(()),
+        }
+    }
+
+    fn started(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// How the one it started ended: with a copy in Lumen's folder, or not.
+    fn ended(&mut self, made: bool) {
+        self.fails = if made {
+            0
+        } else {
+            self.fails.saturating_add(1)
+        };
+    }
+
+    /// A copy is there, whoever made it.
+    fn found(&mut self) {
+        self.fails = 0;
+    }
 }
 
 /// The link's state on the deciding thread.
@@ -129,8 +202,20 @@ pub struct Daemon {
     link: Option<Link>,
     conn: Arc<Conn>,
     icons_busy: bool,
-    icons_reply_to: Option<u64>,
+    /// The shell's `icons` requests the copy under way answers, one each.
+    icons_waiting: Vec<u64>,
     icons_after_modes: bool,
+    /// When the last copy ended, for `ICONS_ASK_GAP`.
+    icons_ended: Option<Instant>,
+    icons_auto: AutoIcons,
+    /// The copy under way is the walk's.
+    icons_auto_running: bool,
+    /// The walk wanted a copy while one ran: it looks again at its end.
+    icons_again: bool,
+    privacy_busy: bool,
+    /// The shell's `status` requests the read under way answers.
+    privacy_waiting: Vec<u64>,
+    privacy_last: Option<(Instant, Privacy)>,
     screen_last: Option<Instant>,
     remounts: u32,
     last: BTreeMap<&'static str, String>,
@@ -245,8 +330,15 @@ impl Daemon {
             link: None,
             conn: Arc::new(Conn::default()),
             icons_busy: false,
-            icons_reply_to: None,
+            icons_waiting: Vec::new(),
             icons_after_modes: false,
+            icons_ended: None,
+            icons_auto: AutoIcons::default(),
+            icons_auto_running: false,
+            icons_again: false,
+            privacy_busy: false,
+            privacy_waiting: Vec::new(),
+            privacy_last: None,
             screen_last: None,
             remounts: 0,
             last: BTreeMap::new(),
@@ -290,8 +382,8 @@ impl Daemon {
         );
     }
 
-    /// `status` in root's folder, rewritten whole: for `lumend status`,
-    /// `tools/lumend.sh status` and, later, the Privacy panel.
+    /// `status` in root's folder, rewritten whole: for `lumend status` and
+    /// `tools/lumend.sh status`. The shell asks over its link instead.
     fn write_status(&self) {
         let mut text = format!(
             "pid {}\nversion {}\nup {}s\n",
@@ -299,7 +391,7 @@ impl Daemon {
             env!("CARGO_PKG_VERSION"),
             self.started.elapsed().as_secs()
         );
-        text.push_str(&Reply::Status(self.parts).line());
+        text.push_str(&format!("status {}\n", self.parts.words()));
         for (key, line) in &self.last {
             text.push_str(&format!("last {key} {}\n", crate::log::clean(line)));
         }
@@ -495,9 +587,11 @@ impl Daemon {
         }
     }
 
+    /// An icon copy, unless one is under way; `reply_to` is a shell request
+    /// it answers, with the one under way if there is one.
     fn start_icons(&mut self, reply_to: Option<u64>) {
-        if reply_to.is_some() {
-            self.icons_reply_to = reply_to;
+        if let Some(id) = reply_to {
+            self.icons_waiting.push(id);
         }
         if self.icons_busy {
             return;
@@ -528,8 +622,134 @@ impl Daemon {
             Ok(icons) => icons,
             Err((fault, _)) => Icons::Failed(fault),
         };
-        if let Some(id) = self.icons_reply_to.take() {
+        if answer != Icons::Busy {
+            self.icons_ended = Some(Instant::now());
+        }
+        for id in std::mem::take(&mut self.icons_waiting) {
             self.conn.send(id, &Reply::Icons(answer));
+        }
+        let mut again = std::mem::take(&mut self.icons_again);
+        if std::mem::take(&mut self.icons_auto_running) {
+            let made = matches!(answer, Icons::Changed { .. } | Icons::Unchanged);
+            self.icons_auto.ended(made);
+            // One that changed Lumen's folder wakes the walk; one that
+            // failed may not, so it looks again when its pace allows.
+            again |= !made;
+        }
+        if again {
+            self.auto_icons();
+        }
+    }
+
+    /// The shell's `icons`: a copy, unless one ended within
+    /// `ICONS_ASK_GAP`. One under way answers it too.
+    fn ask_icons(&mut self, id: u64, now: Instant) {
+        if !self.on(Part::Icons) {
+            self.conn.send(id, &Reply::Icons(Icons::Off));
+        } else if self.icons_waiting.len() >= MAX_WAITING {
+            self.refuse(id, Refusal::TooFast);
+        } else if !self.icons_busy
+            && self
+                .icons_ended
+                .is_some_and(|t| now.duration_since(t) < ICONS_ASK_GAP)
+        {
+            self.conn.send(id, &Reply::Icons(Icons::Recent));
+        } else {
+            self.start_icons(Some(id));
+        }
+    }
+
+    /// The walk's own copy, when Lumen's folder has none: an install
+    /// leaves it so, and the shell then shows only the icons its package
+    /// carries. `AutoIcons` keeps a copy that can't be made from running in
+    /// a loop.
+    fn auto_icons(&mut self) {
+        if !self.on(Part::Icons) || self.bus.is_none() {
+            return;
+        }
+        if self.icons_busy {
+            self.icons_again = true;
+            return;
+        }
+        match icons::has_copy(&self.root) {
+            Ok(true) => {
+                self.icons_auto.found();
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                say!("icons: not looked for a copy: {e}");
+                return;
+            }
+        }
+        let now = Instant::now();
+        match self.icons_auto.may_start(now) {
+            Ok(()) => {
+                say!("icons: no copy in Lumen's folder; making one");
+                self.icons_auto.started(now);
+                self.icons_auto_running = true;
+                self.start_icons(None);
+            }
+            Err(when) => self.at_most(when, Timer::IconsAuto),
+        }
+    }
+
+    /// The shell's `status`: the parts, and the Privacy panel's fields read
+    /// on their own thread, one read at a time, kept for `PRIVACY_FRESH`.
+    fn ask_status(&mut self, id: u64, now: Instant) {
+        if let Some((at, privacy)) = self.privacy_last
+            && now.duration_since(at) < PRIVACY_FRESH
+        {
+            let status = Status {
+                parts: self.parts,
+                privacy,
+            };
+            self.conn.send(id, &Reply::Status(status));
+            return;
+        }
+        if self.privacy_waiting.len() >= MAX_WAITING {
+            self.refuse(id, Refusal::TooFast);
+            return;
+        }
+        self.privacy_waiting.push(id);
+        if self.privacy_busy {
+            return;
+        }
+        self.privacy_busy = true;
+        let (root, runner, tx) = (self.root.clone(), Arc::clone(&self.runner), self.tx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("privacy".to_owned())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let _ = tx.send(Event::PrivacyDone(privacy::read(
+                    &root,
+                    runner.as_ref(),
+                    now,
+                )));
+            });
+        if spawned.is_err() {
+            say!("privacy: no thread; answered unknown");
+            self.privacy_busy = false;
+            self.answer_status(Privacy::default());
+        }
+    }
+
+    fn finish_privacy(&mut self, privacy: Privacy) {
+        self.privacy_busy = false;
+        self.privacy_last = Some((Instant::now(), privacy));
+        self.answer_status(privacy);
+    }
+
+    fn answer_status(&mut self, privacy: Privacy) {
+        let status = Status {
+            parts: self.parts,
+            privacy,
+        };
+        for id in std::mem::take(&mut self.privacy_waiting) {
+            self.conn.send(id, &Reply::Status(status));
         }
     }
 
@@ -566,6 +786,7 @@ impl Daemon {
                         self.start_icons(None);
                     }
                 }
+                self.auto_icons();
             }
             Err(e) => self.note("modes", format!("modes: {e}")),
         }
@@ -690,6 +911,10 @@ impl Daemon {
                     link.hello = None;
                     link.requests.clear();
                 }
+                // The old connection's requests go unanswered; a copy or a
+                // read under way answers the new one's.
+                self.icons_waiting.clear();
+                self.privacy_waiting.clear();
                 let _ = id;
             }
             LinkEvent::Down(_, why) => say!("link: the connection ended: {why}"),
@@ -723,14 +948,8 @@ impl Daemon {
             }
             Request::Hello { .. } => self.refuse(id, Refusal::Version),
             _ if !greeted => self.refuse(id, Refusal::Unknown),
-            Request::Status => self.conn.send(id, &Reply::Status(self.parts)),
-            Request::Icons => {
-                if self.on(Part::Icons) {
-                    self.start_icons(Some(id));
-                } else {
-                    self.conn.send(id, &Reply::Icons(Icons::Off));
-                }
-            }
+            Request::Status => self.ask_status(id, now),
+            Request::Icons => self.ask_icons(id, now),
             Request::ScreenOff => {
                 let answer = self.screen_off(now);
                 self.conn.send(id, &Reply::ScreenOff(answer));
@@ -867,6 +1086,7 @@ impl Daemon {
             }
             Timer::BusRetry => self.start_bus(),
             Timer::Resubscribe(id) => self.subscribe(id),
+            Timer::IconsAuto => self.auto_icons(),
         }
     }
 
@@ -957,6 +1177,7 @@ impl Daemon {
                 Some(Event::Luna(..)) => {}
                 Some(Event::Link(e)) => self.on_link(e),
                 Some(Event::IconsDone(result)) => self.finish_icons(result),
+                Some(Event::PrivacyDone(privacy)) => self.finish_privacy(privacy),
             }
             if kill_switch(&self.root) {
                 self.kill_switch();
@@ -1063,9 +1284,13 @@ mod tests {
     use super::*;
     use crate::bus::fake::FakeBus;
     use crate::keeper::BOOT_RETRY;
-    use crate::paths::HOLD_NAME;
+    use crate::paths::{DEV_APPS, HOLD_NAME};
+    use crate::run::fake::FakeRunner;
+    use lumend_proto::{Guard, GuardMode};
     use serde_json::json;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
 
     const HDMI: &str = "com.webos.app.hdmi3";
@@ -1082,6 +1307,106 @@ mod tests {
     }
 
     impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// A daemon on a scratch tree holding Lumen's folder as an install
+    /// leaves it (no icon copy), with the parts named switched on, a fake
+    /// bus and a fake runner. Nothing starts until a test calls it.
+    struct Tv {
+        base: PathBuf,
+        d: Daemon,
+        rx: Receiver<Event>,
+        bus: Arc<FakeBus>,
+        runner: Arc<FakeRunner>,
+    }
+
+    impl Tv {
+        fn new(parts: &[Part]) -> Self {
+            let base = crate::fsat::scratch("daemon");
+            let root = Root::at(&base);
+            let app = root.path(&format!("{DEV_APPS}/usr/palm/applications/{APP_ID}"));
+            std::fs::create_dir_all(&app).unwrap();
+            for d in ["usr", "usr/palm", "usr/palm/applications"] {
+                let p = root.path(&format!("{DEV_APPS}/{d}"));
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(app.join("appinfo.json"), "{}").unwrap();
+            let mut conf = Conf::default();
+            for part in parts {
+                conf.set(*part, true);
+            }
+            let lock = File::create(base.join("lock")).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut d = Daemon::new(root, conf, tx, lock);
+            for part in parts {
+                d.parts.set(*part, State::On);
+            }
+            let bus = Arc::new(FakeBus::default());
+            bus.reply(
+                bus::LAUNCH_POINTS,
+                Ok(json!({"returnValue": true, "launchPoints": []})),
+            );
+            d.bus = Some(Arc::clone(&bus) as Arc<dyn Bus>);
+            let runner = Arc::new(FakeRunner::default());
+            d.runner = Arc::clone(&runner) as Arc<dyn Runner>;
+            Self {
+                base,
+                d,
+                rx,
+                bus,
+                runner,
+            }
+        }
+
+        fn app(&self) -> PathBuf {
+            self.d
+                .root
+                .path(&format!("{DEV_APPS}/usr/palm/applications/{APP_ID}"))
+        }
+
+        /// The shell's end of a connection lumend knows as `id`.
+        fn shell(&self, id: u64) -> BufReader<UnixStream> {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            theirs.set_read_timeout(Some(5 * SECOND)).unwrap();
+            self.d.conn.replace(id, ours);
+            BufReader::new(theirs)
+        }
+
+        /// The worker's event, handled as the daemon's loop handles it.
+        fn worker_done(&mut self) {
+            match self.rx.recv_timeout(10 * SECOND) {
+                Ok(Event::IconsDone(result)) => self.d.finish_icons(result),
+                Ok(Event::PrivacyDone(privacy)) => self.d.finish_privacy(privacy),
+                other => panic!("no worker event: {other:?}"),
+            }
+        }
+
+        fn copies(&self) -> usize {
+            self.bus.calls_to(bus::LAUNCH_POINTS).len()
+        }
+
+        fn timer(&self, timer: &Timer) -> Option<Instant> {
+            self.d
+                .timers
+                .iter()
+                .find(|(_, t)| *t == timer)
+                .map(|((at, _), _)| *at)
+        }
+
+        /// `timer` fired now, taken off the list first as the loop does.
+        fn fire(&mut self, timer: Timer) {
+            self.d.timers.retain(|_, t| *t != timer);
+            self.d.on_timer(timer);
+        }
+    }
+
+    impl Drop for Tv {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
@@ -1362,5 +1687,300 @@ mod tests {
         r.life("netflix", "foreground");
         assert!(r.d.timers.is_empty());
         assert_eq!(r.launches(), 1);
+    }
+
+    fn line(shell: &mut BufReader<UnixStream>) -> String {
+        let mut line = String::new();
+        shell.read_line(&mut line).unwrap();
+        line
+    }
+
+    fn ago(d: Duration) -> Instant {
+        Instant::now().checked_sub(d).unwrap()
+    }
+
+    #[test]
+    fn the_walks_copies_are_paced_and_back_off_while_they_fail() {
+        let t0 = Instant::now();
+        let mut auto = AutoIcons::default();
+        assert_eq!(auto.may_start(t0), Ok(()), "the first at once");
+        auto.started(t0);
+        assert_eq!(auto.may_start(t0 + 9 * SECOND), Err(t0 + 10 * SECOND));
+        assert_eq!(auto.may_start(t0 + 10 * SECOND), Ok(()));
+        auto.ended(false);
+        assert_eq!(auto.may_start(t0 + 59 * SECOND), Err(t0 + 60 * SECOND));
+        auto.ended(false);
+        assert_eq!(auto.gap(), 120 * SECOND);
+        auto.ended(false);
+        assert_eq!(auto.gap(), 240 * SECOND);
+        for _ in 0..100 {
+            auto.ended(false);
+        }
+        assert_eq!(auto.gap(), AutoIcons::MAX_BACKOFF);
+        auto.fails = u32::MAX;
+        auto.ended(false);
+        assert_eq!(auto.gap(), AutoIcons::MAX_BACKOFF, "no overflow");
+        auto.found();
+        assert_eq!(auto.gap(), AutoIcons::MIN_GAP);
+        auto.ended(false);
+        auto.ended(true);
+        assert_eq!(auto.gap(), AutoIcons::MIN_GAP);
+    }
+
+    #[test]
+    fn the_walk_copies_the_icons_when_an_install_left_none_and_only_then() {
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes]);
+        tv.d.walk_modes();
+        assert!(tv.d.icons_busy && tv.d.icons_auto_running);
+        tv.worker_done();
+        assert_eq!(icons::has_copy(&tv.d.root), Ok(true));
+        assert_eq!(tv.copies(), 1);
+        assert!(tv.d.last["icons"].starts_with("icons: changed"));
+        // The copy changed Lumen's folder, which wakes the walk: a copy is
+        // there, so nothing more.
+        tv.d.walk_modes();
+        assert!(!tv.d.icons_busy);
+        assert_eq!(tv.copies(), 1);
+        assert_eq!(tv.timer(&Timer::IconsAuto), None);
+        // An install takes the copy away moments later: the walk copies
+        // again once ten seconds have passed since the last.
+        std::fs::remove_dir_all(tv.app().join(icons::OUT)).unwrap();
+        tv.d.walk_modes();
+        assert!(!tv.d.icons_busy);
+        let at = tv.timer(&Timer::IconsAuto).expect("a copy later");
+        assert!(at <= Instant::now() + AutoIcons::MIN_GAP);
+        tv.d.icons_auto.last = Some(ago(11 * SECOND));
+        tv.fire(Timer::IconsAuto);
+        assert!(tv.d.icons_busy);
+        tv.worker_done();
+        assert_eq!(tv.copies(), 2);
+        assert_eq!(icons::has_copy(&tv.d.root), Ok(true));
+    }
+
+    #[test]
+    fn the_walk_starts_no_copy_with_icons_off_without_a_bus_or_beside_one_under_way() {
+        let mut tv = Tv::new(&[Part::Modes]);
+        tv.d.walk_modes();
+        assert!(!tv.d.icons_busy);
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes]);
+        tv.d.bus = None;
+        tv.d.walk_modes();
+        assert!(!tv.d.icons_busy);
+        assert_eq!(tv.timer(&Timer::IconsAuto), None);
+        // One under way (the bus's, at boot): the walk looks again when it
+        // ends, and finds the copy it made.
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes]);
+        tv.d.start_icons(None);
+        tv.d.walk_modes();
+        assert!(tv.d.icons_again && !tv.d.icons_auto_running);
+        tv.worker_done();
+        assert!(!tv.d.icons_busy && !tv.d.icons_again);
+        assert_eq!(tv.copies(), 1);
+    }
+
+    #[test]
+    fn a_copy_the_walk_cant_make_is_tried_again_less_and_less_often() {
+        let mut tv = Tv::new(&[Part::Icons, Part::Modes]);
+        tv.bus.replies.lock().unwrap().clear();
+        tv.bus
+            .reply(bus::LAUNCH_POINTS, Ok(json!({"returnValue": false})));
+        tv.d.walk_modes();
+        tv.worker_done();
+        assert_eq!(tv.d.icons_auto.fails, 1);
+        assert!(tv.d.last["icons"].contains("FAILED (Luna)"));
+        let at = tv.timer(&Timer::IconsAuto).expect("tried again later");
+        assert!(at > Instant::now() + 50 * SECOND && at <= Instant::now() + 60 * SECOND);
+        // Walks meanwhile change nothing.
+        tv.d.walk_modes();
+        assert!(!tv.d.icons_busy);
+        assert_eq!(tv.timer(&Timer::IconsAuto), Some(at));
+        // The next one fails too: twice as long.
+        tv.d.icons_auto.last = Some(ago(61 * SECOND));
+        tv.fire(Timer::IconsAuto);
+        tv.worker_done();
+        assert_eq!(tv.d.icons_auto.fails, 2);
+        let at = tv.timer(&Timer::IconsAuto).unwrap();
+        assert!(at > Instant::now() + 110 * SECOND);
+        assert_eq!(tv.copies(), 2);
+    }
+
+    #[test]
+    fn the_shells_icons_starts_one_copy_in_a_while_and_shares_one_under_way() {
+        let mut tv = Tv::new(&[Part::Icons]);
+        let mut shell = tv.shell(7);
+        let now = Instant::now();
+        tv.d.ask_icons(7, now);
+        assert!(tv.d.icons_busy);
+        tv.d.ask_icons(7, now);
+        tv.worker_done();
+        let made = Reply::Icons(Icons::Changed {
+            copied: 0,
+            refused: 0,
+        })
+        .line();
+        assert_eq!(line(&mut shell), made);
+        assert_eq!(line(&mut shell), made);
+        assert_eq!(tv.copies(), 1);
+        // Moments later: no copy.
+        tv.d.ask_icons(7, Instant::now());
+        assert_eq!(line(&mut shell), Reply::Icons(Icons::Recent).line());
+        assert!(!tv.d.icons_busy);
+        // Once the gap has passed: a copy.
+        tv.d.icons_ended = Some(ago(ICONS_ASK_GAP + SECOND));
+        tv.d.ask_icons(7, Instant::now());
+        tv.worker_done();
+        assert_eq!(line(&mut shell), Reply::Icons(Icons::Unchanged).line());
+        assert_eq!(tv.copies(), 2);
+    }
+
+    #[test]
+    fn the_shells_icons_is_off_with_the_part_and_too_fast_past_the_waiting_list() {
+        let mut tv = Tv::new(&[Part::Modes]);
+        let mut shell = tv.shell(7);
+        tv.d.ask_icons(7, Instant::now());
+        assert_eq!(line(&mut shell), Reply::Icons(Icons::Off).line());
+        assert_eq!(tv.copies(), 0);
+
+        let mut tv = Tv::new(&[Part::Icons]);
+        let mut shell = tv.shell(7);
+        let now = Instant::now();
+        for _ in 0..=MAX_WAITING {
+            tv.d.ask_icons(7, now);
+        }
+        assert_eq!(line(&mut shell), Reply::Error(Refusal::TooFast).line());
+        assert_eq!(tv.d.conn.current(), None, "the connection is closed");
+        assert_eq!(tv.d.icons_waiting.len(), MAX_WAITING);
+        // A new connection: the old one's requests are dropped, and the
+        // copy under way answers the new one's.
+        tv.d.on_link(LinkEvent::Up(8));
+        assert!(tv.d.icons_waiting.is_empty());
+        let mut shell = tv.shell(8);
+        tv.d.ask_icons(8, now);
+        tv.worker_done();
+        assert!(line(&mut shell).starts_with("icons changed"));
+        assert_eq!(tv.copies(), 1);
+    }
+
+    fn s1_answers(runner: &FakeRunner) {
+        runner.answer(
+            "iptables -L INPUT -n",
+            true,
+            "Chain INPUT (policy ACCEPT)\n\
+             REJECT     tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:11111\n",
+        );
+        runner.answer("initctl status uploadd", true, "uploadd start/running\n");
+        for job in ["crashreportd", "rdxd", "remotelogger"] {
+            runner.answer(
+                &format!("initctl status {job}"),
+                true,
+                &format!("{job} stop/waiting\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn status_carries_the_privacy_panels_fields_read_once_in_a_while() {
+        let mut tv = Tv::new(&[Part::S1, Part::Link]);
+        s1_answers(&tv.runner);
+        let mut shell = tv.shell(7);
+        let now = Instant::now();
+        tv.d.ask_status(7, now);
+        tv.d.ask_status(7, now);
+        assert!(tv.d.privacy_busy);
+        tv.worker_done();
+        let mut parts = Parts::default();
+        parts.set(Part::S1, State::On);
+        parts.set(Part::Link, State::On);
+        let want = Reply::Status(Status {
+            parts,
+            privacy: Privacy {
+                guard: None,
+                port_closed: Some(true),
+                jobs_running: Some(1),
+            },
+        })
+        .line();
+        assert_eq!(line(&mut shell), want);
+        assert_eq!(line(&mut shell), want);
+        assert_eq!(tv.runner.ran().len(), 5, "one read for both");
+        // Within PRIVACY_FRESH the read is kept.
+        tv.d.ask_status(7, Instant::now());
+        assert_eq!(line(&mut shell), want);
+        assert!(!tv.d.privacy_busy);
+        assert_eq!(tv.runner.ran().len(), 5);
+        // After it, read again: Guard's file is there now.
+        let guard = tv.d.root.path(privacy::GUARD_DIR);
+        std::fs::create_dir_all(&guard).unwrap();
+        let updated = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            guard.join(privacy::GUARD_STATUS),
+            format!(
+                "mode log\nupdated {updated}\nlookups_today 12\nblocked_today 0\nwould_block_today 3\n"
+            ),
+        )
+        .unwrap();
+        tv.d.privacy_last = Some((ago(PRIVACY_FRESH + SECOND), Privacy::default()));
+        tv.d.ask_status(7, Instant::now());
+        tv.worker_done();
+        let Ok(Reply::Status(status)) = Reply::parse(line(&mut shell).trim_end()) else {
+            panic!("no status");
+        };
+        assert_eq!(
+            status.privacy.guard,
+            Some(Guard {
+                mode: GuardMode::Log,
+                running: true,
+                lookups_today: 12,
+                blocked_today: 0,
+                would_block_today: 3,
+            })
+        );
+        assert_eq!(tv.runner.ran().len(), 10);
+    }
+
+    #[test]
+    fn status_is_too_fast_past_the_waiting_list_and_unknown_when_nothing_answers() {
+        let mut tv = Tv::new(&[Part::Link]);
+        let mut shell = tv.shell(7);
+        let now = Instant::now();
+        for _ in 0..=MAX_WAITING {
+            tv.d.ask_status(7, now);
+        }
+        assert_eq!(line(&mut shell), Reply::Error(Refusal::TooFast).line());
+        tv.d.on_link(LinkEvent::Up(8));
+        assert!(tv.d.privacy_waiting.is_empty());
+        let mut shell = tv.shell(8);
+        tv.d.ask_status(8, now);
+        tv.worker_done();
+        let mut parts = Parts::default();
+        parts.set(Part::Link, State::On);
+        // The fake runner answers nothing: every field unknown.
+        assert_eq!(
+            line(&mut shell),
+            Reply::Status(Status {
+                parts,
+                privacy: Privacy::default(),
+            })
+            .line()
+        );
+    }
+
+    #[test]
+    fn the_status_file_names_every_part() {
+        let tv = Tv::new(&[Part::Icons]);
+        let dir = tv.d.root.path(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        tv.d.write_status();
+        let text = std::fs::read_to_string(dir.join(STATUS_NAME)).unwrap();
+        assert!(
+            text.contains(
+                "\nstatus s1=off senders=off lg-home=off icons=on modes=off shell=off screen-off=off link=off\n"
+            ),
+            "{text}"
+        );
     }
 }

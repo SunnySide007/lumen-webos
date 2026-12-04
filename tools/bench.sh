@@ -344,7 +344,10 @@ cmd_last_good() {
     tv run "tar -cf - -C /media/developer/apps/usr/palm/applications $APP" </dev/null >"$tmp/previous.tar"
     tar -tf "$tmp/previous.tar" | grep -q "^$APP/lumen-shell$" || die "the TV's copy has no lumen-shell; nothing made"
     rel=${tmp#"$ROOT"/}
-    sh "$ROOT/tools/dev.sh" sh -c "rm -rf /tmp/prev && mkdir /tmp/prev && tar -xf $rel/previous.tar -C /tmp/prev && ares-package --no-minify --outdir $rel /tmp/prev/$APP && python3 -I tools/ipk/fix_modes.py $rel/*.ipk" >"$tmp/package.txt" 2>&1 ||
+    # Without the icon copy (lg-icons, its .old, .new and lock): it is
+    # lumend's to make on the TV, and one the IPK carried would stand for a
+    # copy after a restore while the installer takes it away again.
+    sh "$ROOT/tools/dev.sh" sh -c "rm -rf /tmp/prev && mkdir /tmp/prev && tar --exclude='$APP/lg-icons*' -xf $rel/previous.tar -C /tmp/prev && ares-package --no-minify --outdir $rel /tmp/prev/$APP && python3 -I tools/ipk/fix_modes.py $rel/*.ipk" >"$tmp/package.txt" 2>&1 ||
         die "packaging failed: see $tmp/package.txt"
     tar -xOf "$tmp/previous.tar" "$APP/lumen-shell" | sha256sum | cut -d' ' -f1 >"$tmp/binary.sha256"
     [ "$(cat "$tmp/binary.sha256")" = "$(tv_binary_sha)" ] || die "the copy does not match the TV's binary"
@@ -391,13 +394,14 @@ relaunch_plain() {
     [ -z "$p0" ] || icons_settled "$p0" || true
 }
 
-# Waits for the icon copy of the start after $1 to end: the log's `luna
-# exec` line, which a plain start writes once. 1 if none came in time.
+# Waits for the icon copy of the start after $1 to end: the log's `lumend
+# icons` line, lumend's answer to the shell's one ask after its first list
+# (docs/specs/icons.md). 1 if none came in time.
 icons_settled() {
     waited=0
     while [ $waited -lt "$ICON_COPY_S" ]; do
         sleep 2
-        if tv_step logsince "SINCE=$1" 2>/dev/null | grep -q '\] luna exec: '; then
+        if tv_step logsince "SINCE=$1" 2>/dev/null | grep -q '\] lumend icons: '; then
             return 0
         fi
         waited=$((waited + 2))
@@ -414,14 +418,14 @@ running_apps() {
 # over before the timed starts (start-up read 590 to 728 ms straight after
 # an install on the B9, 550 to 582 ms without one).
 #
-# The new build may also have no icon copy at all: the last good IPK is made
-# from the TV's folder, icons included, so the installer takes them away
-# with it; the shell only refreshes a copy that exists, and lumend makes one
-# only when it starts (4 of 30 icons in two runs of 2026-11-10). The bench
-# then makes it with the script's own fixed command, as root, which is what
-# Homebrew Channel's exec does for the shell. It writes only in Lumen's folder.
+# An install leaves Lumen's folder with no icon copy (4 of 30 icons in two
+# runs of 2026-11-10): the installer takes the folder's away. lumend's mode
+# walk makes a new one when it sees that; the bench makes sure of it before
+# the launch with lumend's own `icons`, as root, which copies as the daemon
+# does, waits its turn beside the daemon's copy, writes only in Lumen's
+# folder, and does nothing with the icons part off or the kill switch set.
 settle_install() {
-    tv run "[ -d $APPDIR/lg-icons ] || /bin/sh $APPDIR/lumen-icons.sh" </dev/null >>"$OUT/install.txt" 2>&1 ||
+    tv run "/var/lib/lumen/lumend/lumend icons" </dev/null >>"$OUT/install.txt" 2>&1 ||
         say "the icon copy failed: $(tail -n 1 "$OUT/install.txt")"
     s0=$(tv run 'date +%s' </dev/null | tr -d '\r')
     tv launch "$APP" </dev/null >/dev/null || return 0

@@ -11,6 +11,8 @@ publish = false
 fontdue.workspace = true
 libloading.workspace = true
 lumen-core.workspace = true
+# lumend's protocol (decision 14): the icon copy and the Privacy panel's read.
+lumend-proto = { path = "../lumend-proto" }
 png.workspace = true
 serde_json.workspace = true
 

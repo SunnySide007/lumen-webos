@@ -361,6 +361,29 @@ impl Home {
         &self.apps
     }
 
+    /// The icons of the same apps listed again (`Launcher::take_relisted`),
+    /// as when the icon copy is made after the first list: an app listed
+    /// with an icon takes it, if it had none or another. The tiles, their
+    /// order and focus stay; an icon is never taken away. How many changed.
+    pub fn set_icons(&mut self, listed: &[App]) -> usize {
+        let mut changed = 0;
+        for app in &mut self.apps {
+            if let Some(icon) = listed
+                .iter()
+                .find(|l| l.id == app.id)
+                .and_then(|l| l.icon.as_ref())
+                && app.icon.as_ref() != Some(icon)
+            {
+                app.icon = Some(icon.clone());
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
+    }
+
     /// The apps the owner made art for, once the shell has listed them.
     pub fn set_owner_art(&mut self, apps: HashSet<AppId>) {
         self.owner_art = apps;

@@ -230,7 +230,7 @@ impl Conn {
         }
     }
 
-    fn replace(&self, id: u64, stream: UnixStream) {
+    pub(crate) fn replace(&self, id: u64, stream: UnixStream) {
         let mut slot = self
             .slot
             .lock()

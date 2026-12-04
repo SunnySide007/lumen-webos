@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use lumen_core::apps::{App, AppId, LaunchError, Launcher};
 use lumen_core::art::Look;
@@ -27,6 +27,10 @@ const LAUNCH_AFTER: Duration = Duration::from_nanos((1e9 / LIFT.omega as f64) as
 /// How often the loop looks for the Privacy read's answer while it is on
 /// its way. The panel's other lines draw meanwhile.
 const PRIVACY_POLL: Duration = Duration::from_millis(50);
+/// How often it looks for a new list while one may come (the icon copy
+/// made after the first list): a few icons appearing a moment later is
+/// fine, and the loop otherwise waits.
+const ICONS_POLL: Duration = Duration::from_millis(250);
 /// How far the pointer must move, in the layout's pixels, before it takes
 /// focus back from a key or from the window coming in front: past a hand's
 /// tremor on the Magic Remote, well under a tile.
@@ -170,7 +174,7 @@ impl<L: Launcher> Shell<L> {
         };
         self.reading_privacy = false;
         let reading = match answer {
-            Ok(out) => Reading::Read(privacy::parse(&out, unix_now())),
+            Ok(state) => Reading::Read(state),
             Err(why) => Reading::Failed(why),
         };
         let said: Vec<String> = privacy::lines(&reading)
@@ -179,6 +183,19 @@ impl<L: Launcher> Shell<L> {
             .collect();
         info!("privacy: {}", said.join("; "));
         self.home.set_privacy(reading);
+    }
+
+    /// When to look for a new list, if one may come.
+    pub(super) fn icons_poll_at(&self, now: Duration) -> Option<Duration> {
+        self.launcher.relist_pending().then_some(now + ICONS_POLL)
+    }
+
+    /// Gives the tiles the icons a new list brought, if it has come.
+    pub(super) fn poll_icons(&mut self) {
+        if let Some(listed) = self.launcher.take_relisted() {
+            let n = self.home.set_icons(&listed);
+            info!("icons: {n} tiles took the new list's icons");
+        }
     }
 
     /// Keeps Reduce Motion for the next start, beside the executable.
@@ -665,14 +682,6 @@ fn window_name(id: u8) -> Option<&'static str> {
     }
 }
 
-/// Seconds since the epoch by the TV's clock, to judge how fresh Guard's
-/// status file is; 0 before the epoch.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +715,28 @@ mod tests {
         assert_eq!(lines[1].value, "512 of 6,789 lookups blocked");
         assert_eq!(lines[2].value, "All stopped");
         assert_eq!(lines[3].value, "Closed");
+    }
+
+    #[test]
+    fn a_new_list_after_the_icon_copy_gives_the_tiles_their_icons() {
+        // The mock lists once, and nothing more comes.
+        assert_eq!(shell().icons_poll_at(ms(0)), None);
+        let mut relisted = MockLauncher::default().list().unwrap();
+        relisted[0].icon = Some("/copy/netflix.png".into());
+        let mut copied = listed(
+            MockLauncher::default().with_relisted(relisted),
+            Duration::ZERO,
+        );
+        copied.home.frame_drawn();
+        assert_eq!(copied.icons_poll_at(ms(5)), Some(ms(5) + ICONS_POLL));
+        assert!(copied.home.apps()[0].icon.is_none());
+        copied.poll_icons();
+        assert_eq!(
+            copied.home.apps()[0].icon.as_deref(),
+            Some(std::path::Path::new("/copy/netflix.png"))
+        );
+        assert!(!copied.home.is_settled(), "the row draws again");
+        assert_eq!(copied.icons_poll_at(ms(10)), None, "once");
     }
 
     #[test]

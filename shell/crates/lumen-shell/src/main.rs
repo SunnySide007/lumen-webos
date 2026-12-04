@@ -16,6 +16,7 @@ mod home_loop;
 mod icons;
 mod local_time;
 mod log;
+mod lumend;
 mod luna;
 mod platform;
 mod render;

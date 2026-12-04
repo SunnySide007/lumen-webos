@@ -567,10 +567,13 @@ fn control_open(look: Look) -> Home {
     let mut home = mock_home().with_look(look);
     let _ = home.handle(press(Dir::Up), Duration::ZERO);
     let _ = home.handle(act(Action::Select), Duration::ZERO);
-    let read =
-        "mode block\nupdated 9\nlookups_today 6789\nblocked_today 512\n--- rules\n--- jobs\n";
+    // Guard blocking, the rule not in, the jobs unknown.
     home.set_privacy(lumen_core::privacy::Reading::Read(
-        lumen_core::privacy::parse(read, 9),
+        lumen_core::privacy::State {
+            port_closed: Some(false),
+            jobs_running: None,
+            ..lumen_core::privacy::b9()
+        },
     ));
     home.settle_now();
     home
