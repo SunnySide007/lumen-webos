@@ -268,8 +268,14 @@ pub fn default_child_signal() -> io::Result<()> {
 /// Closes every descriptor above stderr that this process inherited, so the
 /// supervisor and the forwarder it starts hold nothing of the caller's (a
 /// pipe that would keep an SSH session open, or a file of the boot's).
-/// Called first thing in the supervisor's `main`, before it opens anything.
-pub fn close_inherited_fds() {
+///
+/// # Safety
+///
+/// Nothing in this process may own a descriptor above stderr yet: call it
+/// from `main` before anything opens a file, a socket or a pipe, and before
+/// a second thread starts. A `File` or socket opened earlier would be left
+/// holding a closed (and soon reused) descriptor.
+pub unsafe fn close_inherited_fds() {
     // Listed first, then closed: the listing's own descriptor is closed when
     // the iterator drops, before the loop, so it is among those that fail.
     let fds: Vec<libc::c_int> = match std::fs::read_dir("/proc/self/fd") {
@@ -281,11 +287,10 @@ pub fn close_inherited_fds() {
         Err(_) => return,
     };
     for fd in fds {
-        // SAFETY: close takes an integer and touches no memory. Each of these
-        // descriptors came from the parent: this runs before the supervisor
-        // opens anything, and std opens nothing above 2 before `main`, so no
-        // File or socket in this process owns one and none is left dangling.
-        // A descriptor already closed only fails with EBADF.
+        // SAFETY: close takes an integer and touches no memory. By this
+        // function's contract nothing in the process owns any of these
+        // descriptors (std opens nothing above 2 before `main`), so none is
+        // left dangling. A descriptor already closed only fails with EBADF.
         unsafe {
             libc::close(fd);
         }

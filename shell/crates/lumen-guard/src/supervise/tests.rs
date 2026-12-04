@@ -669,10 +669,11 @@ fn a_lock_that_cannot_be_trusted_is_refused_too() {
         ..fake()
     });
     assert_eq!(code, 1);
-    // Said on the caller's stderr, then in the log, and nothing else done.
+    // Said on the caller's stderr only: another supervisor may own the log,
+    // so it is neither opened nor moved aside. Nothing else is done.
     let done: Vec<&str> = tv.done.iter().map(|(_, d)| d.as_str()).collect();
     let said = format!("say {DIR} is writable by others (drwxrwxrwx); nothing done");
-    assert_eq!(done, [said.as_str(), "log", said.as_str()]);
+    assert_eq!(done, [said.as_str()]);
 }
 
 #[test]
@@ -793,7 +794,7 @@ fn a_mount_that_will_not_come_out_is_said_and_the_rules_and_guard_still_go() {
     });
     assert_eq!(tv.count("umount"), 10);
     assert!(tv.said(&format!(
-        "three heartbeats in a row got no answer; FAILED to unmount {RESOLV}, Guard stopped (fail open)"
+        "three heartbeats in a row got no answer; FAILED to unmount {RESOLV}, no nat rules, Guard stopped (fail open)"
     )));
     assert!(tv.nat.is_empty());
     assert!(!tv.alive);
@@ -962,8 +963,7 @@ fn rules_that_cannot_be_listed_are_never_added_and_the_failure_is_said() {
     assert!(!tv.did("iptables -t nat -A"));
     assert!(tv.said(
         "FAILED to list or remove earlier nat rules, so none is added; \
-         resolv.conf is connman's, no nat rules; FAILED to remove a nat rule, \
-         Guard stopped (fail open)"
+         resolv.conf is connman's, FAILED to remove a nat rule, Guard stopped (fail open)"
     ));
     assert_eq!(tv.mounts, 0);
     assert!(!tv.alive);
@@ -984,6 +984,6 @@ fn a_delete_by_number_that_fails_is_never_tried_twice() {
     assert_eq!(tv.count("iptables -t nat -D OUTPUT 3"), 1);
     assert!(tv.nat.contains(&OTHER_RULE.to_owned()));
     assert!(tv.said(&format!(
-        "{ASKED_TO_STOP}; resolv.conf is connman's, no nat rules; FAILED to remove a nat rule, Guard stopped (fail open)"
+        "{ASKED_TO_STOP}; resolv.conf is connman's, FAILED to remove a nat rule, Guard stopped (fail open)"
     )));
 }

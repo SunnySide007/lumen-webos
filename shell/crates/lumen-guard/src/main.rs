@@ -17,8 +17,10 @@
 //! TV's resolver and two nat rules at it once it answers, and puts them back
 //! when it exits.
 
-// Only `sys` may use `unsafe`; `forbid` can't be lifted for one module, so the
-// rest of the crate is held to it with `deny`.
+// Only `sys` may use `unsafe` (and `close_inherited_fds` below, the one call
+// to an `unsafe fn` of sys's, whose contract only `main` can keep); `forbid`
+// can't be lifted for one module, so the rest of the crate is held to it with
+// `deny`.
 #![deny(unsafe_code)]
 
 mod args;
@@ -57,7 +59,10 @@ fn main() -> ExitCode {
     match args::parse(&argv) {
         Ok(Command::Run(config)) => run(*config),
         Ok(Command::Probe { addr, name }) => probe(addr, &name),
-        Ok(Command::Supervise { root }) => supervise::main(&root),
+        Ok(Command::Supervise { root }) => {
+            close_inherited_fds();
+            supervise::main(&root)
+        }
         Ok(Command::Help) => {
             print!("{}", args::USAGE);
             ExitCode::SUCCESS
@@ -67,6 +72,16 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What the supervisor's caller left open past stderr, closed before the
+/// supervisor opens anything (sys::close_inherited_fds).
+#[allow(unsafe_code)]
+fn close_inherited_fds() {
+    // SAFETY: called from `main` right after the arguments are parsed, which
+    // opens nothing, on the only thread: no File or socket in this process
+    // owns a descriptor above stderr yet.
+    unsafe { sys::close_inherited_fds() }
 }
 
 fn run(config: Config) -> ExitCode {

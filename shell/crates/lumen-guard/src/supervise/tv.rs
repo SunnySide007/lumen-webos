@@ -12,9 +12,10 @@
 //! the pattern, copied rather than shared.)
 //!
 //! A panic would end the supervisor without its fail-open (the release build
-//! aborts), so a panic hook does a best-effort one: [`arm_panic_hook`]. Once
-//! the forwarder runs, the supervisor lowers its own OOM score adjustment to
-//! -900 (the forwarder keeps the one it started with), so short of memory
+//! aborts), so a panic hook does a best-effort one, with the normal path's
+//! retries: [`arm_panic_hook`]. Once the forwarder runs, the supervisor
+//! lowers its own OOM score adjustment to -900 unless it is lower already,
+//! and raises the forwarder's to 0 if it inherited less, so short of memory
 //! the kernel ends Guard, which the supervisor fails open for, first.
 
 use std::fs::{self, File, OpenOptions};
@@ -46,9 +47,15 @@ const STOP_TICK: Duration = Duration::from_millis(100);
 /// How long a forwarder that was sent SIGKILL is waited for.
 const REAP_WAIT: Duration = Duration::from_secs(5);
 const ROOT: u32 = 0;
-/// The supervisor's own OOM score adjustment, set once the forwarder runs.
+/// The supervisor's own OOM score adjustment, as /proc shows it.
 const OOM_SCORE_ADJ_FILE: &str = "/proc/self/oom_score_adj";
-const OOM_SCORE_ADJ: &str = "-900\n";
+/// What the supervisor lowers its own to once the forwarder runs, unless it
+/// is lower already.
+const OOM_SUPERVISOR: i32 = -900;
+/// What the forwarder's is raised to when it inherited less.
+const OOM_FORWARDER: i32 = 0;
+/// Between two unmounts in the panic hook's fail-open, when one fails.
+const PANIC_UNMOUNT_PAUSE: Duration = Duration::from_millis(200);
 
 /// Every path the supervisor uses, under one root: `/` on the TV.
 #[derive(Debug, Clone)]
@@ -68,6 +75,8 @@ pub struct Paths {
     pub connman: PathBuf,
     pub upstream_file: PathBuf,
     pub oom_score_adj: PathBuf,
+    /// /proc, for the forwarder's OOM score adjustment.
+    pub proc: PathBuf,
     pub search: Vec<PathBuf>,
 }
 
@@ -91,6 +100,7 @@ impl Paths {
             connman: at(super::CONNMAN),
             upstream_file: at(super::UPSTREAM_FILE),
             oom_score_adj: at(OOM_SCORE_ADJ_FILE),
+            proc: at("/proc"),
             search: SEARCH.iter().map(|dir| root.join(dir)).collect(),
         }
     }
@@ -236,19 +246,8 @@ impl Os for Tv {
         CHILD.store(pid, Ordering::SeqCst);
         self.child = Some(child);
         self.reaped = false;
-        // Lowered only now, so the forwarder keeps the score it was started
-        // with: short of memory, the kernel ends Guard, which the supervisor
-        // sees and fails open for, before the supervisor, whose end would
-        // leave Guard in place with no one watching it.
-        let lowered = OpenOptions::new()
-            .write(true)
-            .open(&self.paths.oom_score_adj)
-            .and_then(|mut file| file.write_all(OOM_SCORE_ADJ.as_bytes()));
-        if let Err(e) = lowered {
-            self.say(&format!(
-                "note: cannot lower the supervisor's OOM score ({}): {e}",
-                self.paths.oom_score_adj.display()
-            ));
+        for line in order_oom_scores(&self.paths, pid) {
+            self.say(&line);
         }
         Ok(pid)
     }
@@ -357,6 +356,80 @@ impl Os for Tv {
     }
 }
 
+/// Once the forwarder (`pid`) runs: short of memory, the kernel should end
+/// Guard, which the supervisor sees and fails open for, before the
+/// supervisor, whose end would leave Guard in place with no one watching
+/// it. From the score both inherited, the supervisor's is only ever lowered
+/// and the forwarder's only ever raised ([`oom_scores`]). The lines to log:
+/// what each is now, after a note for any write that failed.
+fn order_oom_scores(paths: &Paths, pid: u32) -> Vec<String> {
+    let mine = &paths.oom_score_adj;
+    let inherited = match read_score(mine) {
+        Ok(score) => score,
+        Err(e) => {
+            return vec![format!(
+                "note: cannot read {}: {e}; OOM scores left as they are",
+                mine.display()
+            )];
+        }
+    };
+    let (lower, raise) = oom_scores(inherited);
+    let mut lines = Vec::new();
+    let (mut supervisor, mut forwarder) = (inherited, inherited);
+    if let Some(score) = raise {
+        let path = paths.proc.join(pid.to_string()).join("oom_score_adj");
+        match write_score(&path, score) {
+            Ok(()) => forwarder = score,
+            Err(e) => lines.push(format!(
+                "note: cannot raise Guard's OOM score ({}): {e}",
+                path.display()
+            )),
+        }
+    }
+    if let Some(score) = lower {
+        match write_score(mine, score) {
+            Ok(()) => supervisor = score,
+            Err(e) => lines.push(format!(
+                "note: cannot lower the supervisor's OOM score ({}): {e}",
+                mine.display()
+            )),
+        }
+    }
+    lines.push(format!(
+        "OOM score adjustment: {inherited} inherited; the supervisor's {supervisor}, Guard's {forwarder}"
+    ));
+    lines
+}
+
+/// From the OOM score adjustment the supervisor and the forwarder both
+/// inherited: what to set the supervisor's to (only ever lower) and the
+/// forwarder's (only ever higher); `None` leaves one as it is.
+fn oom_scores(inherited: i32) -> (Option<i32>, Option<i32>) {
+    (
+        (inherited > OOM_SUPERVISOR).then_some(OOM_SUPERVISOR),
+        (inherited < OOM_FORWARDER).then_some(OOM_FORWARDER),
+    )
+}
+
+fn read_score(path: &Path) -> io::Result<i32> {
+    let text = fs::read_to_string(path)?;
+    let text = text.trim();
+    text.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a number: {text:?}"),
+        )
+    })
+}
+
+/// `score` into a /proc file that is there already (never a new file).
+fn write_score(path: &Path, score: i32) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .write_all(format!("{score}\n").as_bytes())
+}
+
 /// After the usual panic message (into the log), a best-effort fail-open if
 /// this run has started the forwarder and not yet failed open itself.
 pub fn arm_panic_hook(paths: Paths) {
@@ -372,24 +445,27 @@ pub fn arm_panic_hook(paths: Paths) {
     }));
 }
 
-/// The fail-open in its order, as far as a panicking process can take it:
-/// every copy of the mount out, then Guard's rules, then SIGTERM to `child`
-/// (the forwarder, if it is still this process's; 0 if not). It waits for
-/// nothing, and one line says how it went.
+/// The fail-open in its order, as far as a panicking process can take it,
+/// with the normal path's retries: every copy of the mount out (a short
+/// pause after an unmount that fails), then Guard's rules (each listing
+/// tried again a second later, and a rule iptables won't delete by its spec
+/// deleted by its number), then SIGTERM to `child` (the forwarder, if it is
+/// still this process's; 0 if not). It waits for nothing after the SIGTERM,
+/// and one line says how it went.
 pub fn fail_open_after_panic(paths: &Paths, child: u32) {
     for _ in 0..super::UNMOUNT_TRIES {
         if !files::mounted(&paths.resolv, &paths.ours, &paths.mounts) {
             break;
         }
-        let _ = sys::unmount(&paths.resolv);
+        if sys::unmount(&paths.resolv).is_err() {
+            thread::sleep(PANIC_UNMOUNT_PAUSE);
+        }
     }
     let unmounted = !files::mounted(&paths.resolv, &paths.ours, &paths.mounts);
     let rules_out = remove_rules_after_panic(paths);
-    if child > 1 {
-        let _ = sys::terminate(child);
-    }
+    let stopped = child > 1 && sys::terminate(child).is_ok();
     say_line(&format!(
-        "the supervisor panicked; {}; {}; Guard sent SIGTERM (fail open, best effort)",
+        "the supervisor panicked; {}, {}, {} (fail open, best effort)",
         if unmounted {
             "resolv.conf is connman's"
         } else {
@@ -399,36 +475,62 @@ pub fn fail_open_after_panic(paths: &Paths, child: u32) {
             "no nat rules"
         } else {
             "FAILED to remove a nat rule"
+        },
+        if stopped {
+            "Guard sent SIGTERM"
+        } else {
+            "no forwarder of this run's to stop"
         }
     ));
 }
 
-/// Guard's rules out, by the spec iptables prints for each, without the
+/// Guard's rules out, as `remove_rules` takes them out, without the
 /// supervisor's state (only its paths).
 fn remove_rules_after_panic(paths: &Paths) -> bool {
     let Ok(program) = find_program(&paths.search, "iptables", ROOT) else {
         return false;
     };
-    for _ in 0..super::RULE_TRIES {
-        let listed = match run(
-            &program,
-            "iptables",
-            &["-t", "nat", "-S", "OUTPUT"],
-            RUN_TIMEOUT,
-        ) {
-            Ok(out) if out.success => out,
-            _ => return false,
+    let once = |args: &[&str]| {
+        run(&program, "iptables", args, RUN_TIMEOUT)
+            .ok()
+            .filter(|out| out.success)
+    };
+    // A listing that fails (the xtables lock held a moment) gets a second
+    // try, as in the normal path.
+    let retried = |args: &[&str]| {
+        once(args).or_else(|| {
+            thread::sleep(super::ONE_SECOND);
+            once(args)
+        })
+    };
+    let mut n = 0;
+    loop {
+        let Some(listed) = retried(&["-t", "nat", "-S", "OUTPUT"]) else {
+            return false;
         };
         let Some(spec) = listed.stdout.lines().find_map(super::guards_spec) else {
             return true;
         };
-        let mut args = vec!["-t", "nat", "-D"];
-        args.extend(spec.split_whitespace());
-        if !run(&program, "iptables", &args, RUN_TIMEOUT).is_ok_and(|out| out.success) {
+        if n >= super::RULE_TRIES {
             return false;
         }
+        let mut args = vec!["-t", "nat", "-D"];
+        args.extend(spec.split_whitespace());
+        if once(&args).is_none() {
+            let Some(listed) = retried(&["-t", "nat", "-L", "OUTPUT", "-n", "--line-numbers"])
+            else {
+                return false;
+            };
+            let Some(num) = super::guards_rule_number(&listed.stdout) else {
+                return false;
+            };
+            // Never tried twice: a second try could hit another rule.
+            if once(&["-t", "nat", "-D", "OUTPUT", num]).is_none() {
+                return false;
+            }
+        }
+        n += 1;
     }
-    false
 }
 
 /// Where `name` is, in the first of `dirs` that has it: the file it leads
@@ -543,6 +645,7 @@ mod tests {
         assert_eq!(tv.kill, Path::new(super::super::KILL));
         assert_eq!(tv.search[0], Path::new("/usr/sbin"));
         assert_eq!(tv.oom_score_adj, Path::new("/proc/self/oom_score_adj"));
+        assert_eq!(tv.proc, Path::new("/proc"));
         let test = Paths::under(Path::new("/scratch"));
         assert_eq!(test.resolv, Path::new("/scratch/var/lib/misc/resolv.conf"));
         assert_eq!(test.search[3], Path::new("/scratch/bin"));
@@ -639,5 +742,108 @@ mod tests {
         let status = forwarder.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM));
         assert_eq!(fs::read_to_string(&nat).unwrap(), format!("{others}\n"));
+    }
+
+    #[test]
+    fn a_panic_lists_again_after_a_lock_clash_and_deletes_by_number_when_it_must() {
+        if sys::euid() != ROOT {
+            eprintln!("skipped: not root");
+            return;
+        }
+        let s = Scratch::new("panic-retry");
+        let root = &s.0;
+        let sbin = root.join("usr/sbin");
+        fs::create_dir_all(&sbin).unwrap();
+        fs::set_permissions(&sbin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (nat, calls) = (root.join("nat"), root.join("calls"));
+        let guards = "-p udp --dport 53 ! -o lo ! -d 192.0.2.1 -m dscp ! --dscp 7 -j DNAT --to-destination 127.0.0.2:53";
+        let others = "-p udp --dport 53 -j DNAT --to-destination 192.0.2.99:53";
+        fs::write(&nat, format!("{guards}\n{others}\n")).unwrap();
+        // The first listing meets the xtables lock; a delete by spec is
+        // refused, as by an iptables whose -S doesn't feed back into -D.
+        executable(
+            &sbin.join("iptables"),
+            &format!(
+                "#!/bin/sh\nnat={nat}\necho \"$*\" >>{calls}\ncase \"$*\" in\n\
+                 \"-t nat -S OUTPUT\") if [ ! -e \"$nat.listed\" ]; then : >\"$nat.listed\"; \
+                 echo 'Another app is currently holding the xtables lock.' >&2; exit 4; fi; \
+                 echo '-P OUTPUT ACCEPT'; sed 's/^/-A OUTPUT /' \"$nat\" ;;\n\
+                 \"-t nat -L OUTPUT -n --line-numbers\") echo 'Chain OUTPUT (policy ACCEPT)'; \
+                 awk '{{ print NR, \"DNAT\", \"to:\" $NF }}' \"$nat\" ;;\n\
+                 \"-t nat -D OUTPUT \"[0-9]*) n=${{*#-t nat -D OUTPUT }}; \
+                 awk -v n=\"$n\" 'NR != n' \"$nat\" >\"$nat.new\"; mv \"$nat.new\" \"$nat\" ;;\n\
+                 *) exit 1 ;;\nesac\n",
+                nat = nat.display(),
+                calls = calls.display()
+            ),
+        );
+        fail_open_after_panic(&Paths::under(root), 0);
+        assert_eq!(fs::read_to_string(&nat).unwrap(), format!("{others}\n"));
+        let calls = fs::read_to_string(&calls).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        let by_spec = format!("-t nat -D OUTPUT {guards}");
+        assert_eq!(
+            lines,
+            [
+                "-t nat -S OUTPUT",
+                "-t nat -S OUTPUT",
+                by_spec.as_str(),
+                "-t nat -L OUTPUT -n --line-numbers",
+                "-t nat -D OUTPUT 1",
+                "-t nat -S OUTPUT",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_supervisors_oom_score_only_goes_down_and_guards_only_up() {
+        assert_eq!(oom_scores(0), (Some(-900), None));
+        assert_eq!(oom_scores(-900), (None, Some(0)));
+        assert_eq!(oom_scores(-1000), (None, Some(0)));
+        assert_eq!(oom_scores(300), (Some(-900), None));
+
+        let s = Scratch::new("oom");
+        let paths = Paths::under(&s.0);
+        fs::create_dir_all(s.0.join("proc/self")).unwrap();
+        fs::create_dir_all(s.0.join("proc/4242")).unwrap();
+        let guards = s.0.join("proc/4242/oom_score_adj");
+        // As the door's boot path would give it: the supervisor's stays,
+        // Guard's goes up to 0.
+        fs::write(&paths.oom_score_adj, "-1000\n").unwrap();
+        fs::write(&guards, "").unwrap();
+        assert_eq!(
+            order_oom_scores(&paths, 4242),
+            ["OOM score adjustment: -1000 inherited; the supervisor's -1000, Guard's 0"]
+        );
+        assert_eq!(fs::read_to_string(&paths.oom_score_adj).unwrap(), "-1000\n");
+        assert_eq!(fs::read_to_string(&guards).unwrap(), "0\n");
+        // From 0: the supervisor's goes down, Guard's is left.
+        fs::write(&paths.oom_score_adj, "0\n").unwrap();
+        fs::write(&guards, "").unwrap();
+        assert_eq!(
+            order_oom_scores(&paths, 4242),
+            ["OOM score adjustment: 0 inherited; the supervisor's -900, Guard's 0"]
+        );
+        assert_eq!(fs::read_to_string(&paths.oom_score_adj).unwrap(), "-900\n");
+        assert_eq!(fs::read_to_string(&guards).unwrap(), "");
+        // Unreadable: nothing written.
+        fs::write(&paths.oom_score_adj, "lots\n").unwrap();
+        let said = order_oom_scores(&paths, 4242);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("OOM scores left as they are"), "{said:?}");
+        assert_eq!(fs::read_to_string(&paths.oom_score_adj).unwrap(), "lots\n");
+        // Guard's file gone (it exited): said, and the supervisor's still
+        // goes down only.
+        fs::write(&paths.oom_score_adj, "-950\n").unwrap();
+        fs::remove_file(&guards).unwrap();
+        let said = order_oom_scores(&paths, 4242);
+        assert!(
+            said[0].starts_with("note: cannot raise Guard's OOM score"),
+            "{said:?}"
+        );
+        assert_eq!(
+            said[1],
+            "OOM score adjustment: -950 inherited; the supervisor's -950, Guard's -950"
+        );
     }
 }

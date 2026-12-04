@@ -10,7 +10,8 @@
 //!    one supervisor runs at a time, by an `flock` on a root-only file there
 //!    that it holds for its whole life, so a second one refuses and two can
 //!    never undo each other's work (the hook's watchdog races, as on the B9
-//!    on 2026-11-10). Then the log, `/var/lib/lumen/log/lumen-guard.log`,
+//!    on 2026-11-10). A lock it can't take or trust is said on stderr only:
+//!    the log may be another supervisor's. Then the log, `/var/lib/lumen/log/lumen-guard.log`,
 //!    the run before kept as `.1`, in a folder only root can write; with
 //!    none, it runs unlogged. A Guard already running with no supervisor
 //!    (the pid file names one: an old hook's) means nothing is done; so do a
@@ -28,7 +29,9 @@
 //!    in a row fail open.
 //! 5. **Fail open,** in this order: connman's `resolv.conf` back (every copy
 //!    of the mount out), the rules out, Guard stopped (SIGTERM, so it writes
-//!    its status, then SIGKILL after 5 s); then one line says how each went.
+//!    its status, then SIGKILL after 5 s); then one line says how each went
+//!    (`resolv.conf is connman's` or `FAILED to unmount …`, then `no nat
+//!    rules` or `FAILED to remove a nat rule`).
 //!    SIGTERM to the supervisor does the same, then it exits.
 //!
 //! Everything the TV does goes through [`Os`], so the tests (tests.rs) run
@@ -278,13 +281,11 @@ impl<O: Os> Supervisor<O> {
                 return 1;
             }
             // Guard's folders not root's alone, or a lock that can't be
-            // trusted: said on the caller's stderr, then in the log if one
-            // can be had, for tools/guard.sh status after a boot.
+            // trusted: said on the caller's stderr only. Without a lock to
+            // trust, another supervisor may be running, so its log is not
+            // opened or moved aside.
             Err(err) => {
-                let line = format!("{err}; nothing done");
-                self.say(&line);
-                self.os.open_log();
-                self.say(&line);
+                self.say(&format!("{err}; nothing done"));
                 return 1;
             }
         }
@@ -474,13 +475,17 @@ impl<O: Os> Supervisor<O> {
     /// Step 5: back to connman, in this order: its resolv.conf, the rules,
     /// then Guard (SIGTERM, so it writes its status; SIGKILL after 5 s).
     fn fail_open(&mut self, reason: &str) -> u8 {
-        let mut state = "resolv.conf is connman's, no nat rules".to_owned();
-        if !self.unmount() {
-            state = format!("FAILED to unmount {RESOLV}");
-        }
-        if !self.remove_rules() {
-            state.push_str("; FAILED to remove a nat rule");
-        }
+        let mount = if self.unmount() {
+            "resolv.conf is connman's".to_owned()
+        } else {
+            format!("FAILED to unmount {RESOLV}")
+        };
+        let rules = if self.remove_rules() {
+            "no nat rules"
+        } else {
+            "FAILED to remove a nat rule"
+        };
+        let state = format!("{mount}, {rules}");
         if self.os.alive() {
             self.os.terminate();
             let mut waited = 0;
@@ -595,34 +600,40 @@ impl<O: Os> Supervisor<O> {
     /// The hook's `remove_rule_by_number`: the last rule to Guard, by the
     /// number `-L --line-numbers` gives it.
     fn remove_rule_by_number(&mut self) -> bool {
-        let to = format!("to:{LISTEN}");
-        let Some(listed) = self.iptables(
-            &["-t", "nat", "-L", "OUTPUT", "-n", "--line-numbers"],
-            Step::Retried,
-        ) else {
-            return false;
-        };
-        let Some(num) = listed
-            .stdout
-            .lines()
-            .filter(|line| line.contains(&to))
-            .filter_map(|line| line.split_whitespace().next())
-            .next_back()
-            .filter(|num| num.bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_owned)
+        let Some(listed) = self
+            .iptables(
+                &["-t", "nat", "-L", "OUTPUT", "-n", "--line-numbers"],
+                Step::Retried,
+            )
+            .filter(|out| out.success)
         else {
             return false;
         };
+        let Some(num) = guards_rule_number(&listed.stdout) else {
+            return false;
+        };
+        let num = num.to_owned();
         self.iptables(&["-t", "nat", "-D", "OUTPUT", &num], Step::Once)
             .is_some_and(|out| out.success)
     }
 }
 
+/// The number of the last rule to Guard in an `iptables -t nat -L OUTPUT -n
+/// --line-numbers` listing.
+fn guards_rule_number(listing: &str) -> Option<&str> {
+    let to = format!("to:{LISTEN}");
+    listing
+        .lines()
+        .filter(|line| line.contains(&to))
+        .filter_map(|line| line.split_whitespace().next())
+        .next_back()
+        .filter(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `lumen-guard supervise`, on the TV, with every path under `root` (`/`;
-/// another folder only in tests/supervise.rs).
+/// another folder only in tests/supervise.rs). main.rs has closed every
+/// descriptor it inherited past stderr.
 pub fn main(root: &Path) -> ExitCode {
-    // First, before anything here opens a file of its own.
-    sys::close_inherited_fds();
     let paths = tv::Paths::under(root);
     let mut os = tv::Tv::new(paths.clone());
     for (what, result) in [

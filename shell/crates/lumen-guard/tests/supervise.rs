@@ -3,9 +3,15 @@
 //! behind it on 127.0.0.2:53. What the fake TV in src/supervise/tests.rs
 //! can't show: the lock between two processes, SIGTERM, the log on disk, a
 //! mount refused, what the supervisor writes, and that it leaves no child
-//! behind. Skipped unless root (the build container runs as root); the
-//! mount test also needs a mount namespace of its own (`unshare -m`), and is
-//! skipped without one. One at a time, since each forwarder takes
+//! behind.
+//!
+//! These are meant for the build container (`tools/dev.sh make check`),
+//! which runs as root in a throwaway filesystem; elsewhere they are skipped
+//! unless root, and as root they bind 127.0.0.2:53 and run a real
+//! supervisor, so run them there only on a machine of your own. The mount
+//! test also needs a mount namespace of its own (`unshare -m`, so
+//! CAP_SYS_ADMIN), which the container doesn't grant: there it says
+//! "skipped" and passes. One at a time, since each forwarder takes
 //! 127.0.0.2:53. Made-up addresses only (192.0.2.0/24, RFC 5737).
 //!
 //! The upstream, 192.0.2.1, never answers, so Guard answers only what its
@@ -414,6 +420,12 @@ fn sigterm_fails_open_then_ends_with_its_forwarder_waited_for() {
     );
     // Lowered once the forwarder runs, so the forwarder keeps its own.
     assert_eq!(fs::read_to_string(tv.path(OOM)).unwrap(), "-900\n");
+    assert!(
+        tv.log()
+            .contains("OOM score adjustment: 0 inherited; the supervisor's -900, Guard's 0"),
+        "{}",
+        tv.log()
+    );
 
     let killed = Command::new("kill")
         .args(["-TERM", &supervisor.to_string()])
