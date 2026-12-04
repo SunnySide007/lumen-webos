@@ -28,13 +28,12 @@ which.
 
 * **Installed:** a433623 (the pointer and the smooth fade back in front;
   main has the same shell code), as the Home and the bench's last good.
-  The builds before it are kept in `tools/out/bench/last-good-57c4831/`
-  and `last-good-f5419d9/`.
+  The builds before it (57c4831, f5419d9) and the old home (3a89955) were
+  kept in `tools/out/` on the old PC, and went with it; git has their
+  commits.
   A Home press shows the shell
   lumend keeps hidden, on the Wayland path; a launch by a tool or after a
   bench is on SDL until the shell next closes.
-  The old home, 3a89955, is kept in
-  `tools/out/archive/tv-check-20261031T184850Z/restore/`.
 * **Hooks** in `/var/lib/webosbrew/init.d`: `lumen-guard` (G3) and `lumend`
   (the door). `lumen-privacy` and `lumen-home` are retired to
   `/var/lib/lumen/lumend/retired/`; `tools/lumend.sh door remove` puts
@@ -45,6 +44,20 @@ which.
   `tools/remote.sh config keys=none` hides the pad). `lumen-remote` and the
   phone page are copied but not running, with no 8443 rule.
 * **Not on it:** a running `lumen-remote`; Guard blocking; TLS.
+
+## The PC (2026-12-03)
+
+The PC that built everything above died on 2026-12-03; a new one takes
+over. Its TV key is made, and the TV does not take it yet: once the owner
+turns Telnet on in Homebrew Channel, `tools/handoff.sh rekey` adds the key
+and turns Telnet off again ([setup.md, section
+6](setup.md#6-another-pc-or-one-that-died)). Lost with the old PC: `.env`,
+Guard's owner rules, the backups, the bench's last good builds, the old
+home's restore archive, and Lumen Remote's key and CA. The TV holds the
+owner rules (`tools/guard.sh owner pull`) and the installed build
+(`tools/bench.sh last-good a433623`); the rest is made again. From now on
+`tools/handoff.sh export` keeps what lives outside git in one encrypted
+file.
 
 ## Next
 

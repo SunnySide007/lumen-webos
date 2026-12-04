@@ -29,7 +29,9 @@ request that breaks one will not be merged.
    boot hook checks it first. Create it over SSH (`touch`) and reboot to start
    the TV with Lumen off.
 6. **Keys, not passwords.** All access is SSH with a key the owner installs. No
-   script stores, types or sends a password.
+   script stores, types or sends a password. Which keys open the TV is the
+   owner's to say: `tools/handoff.sh add` and `forget` run on their word, for
+   a key they name, and each keeps `authorized_keys` as it was beside it.
 7. **Never break what the owner paid for.** The LG Content Store, DRM, Netflix,
    Prime Video, Plex and HDMI-CEC stay working; `tools/store-safe-check.sh`
    (Phase 1) verifies the store and DRM hosts after every privacy change.
@@ -108,10 +110,17 @@ In order of escalation:
    provides this), or uninstall the app from LG's app list.
 2. **A boot hook misbehaves:** SSH in, `touch /var/luna/preferences/lumen_disable`,
    reboot. Then fix or remove the hook in `/var/lib/webosbrew/init.d`.
-3. **No SSH:** Homebrew Channel's failsafe mode. If the TV crashes during boot,
+3. **No key works** (the PC that held it died, or its key is lost): turn
+   Telnet on in Homebrew Channel's settings, and unplug the TV for 30
+   seconds if it does not answer. Then `tools/handoff.sh rekey` on the PC
+   adds that PC's key over Telnet and turns Telnet off again over SSH
+   ([setup.md, section 6](setup.md#6-another-pc-or-one-that-died)). Telnet
+   is a root shell for anyone on the network, so it stays on for those
+   minutes only.
+4. **No SSH:** Homebrew Channel's failsafe mode. If the TV crashes during boot,
    Homebrew Channel starts only an emergency Telnet shell; remove the cause,
    then delete `/var/luna/preferences/webosbrew_failsafe`.
-4. **`lumend` and the shell's keep-alive** (decisions 14 and 15, once
+5. **`lumend` and the shell's keep-alive** (decisions 14 and 15, once
    built): the kill switch stops `lumend` at its door, and
    `tools/uninstall-all.sh` removes its luna role and Lumen's keep-alive
    value before it removes the app.
