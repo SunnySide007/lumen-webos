@@ -36,6 +36,21 @@ fn ours_line(net: &str, port: u32) -> String {
     )
 }
 
+/// A source as iptables 1.4 lists it: the address with the host bits
+/// cleared, then `/BITS`, which it leaves out for a single address.
+fn iptables_shows(net: &str) -> String {
+    let (ip, bits) = net.split_once('/').unwrap();
+    let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+    let bits: u32 = bits.parse().unwrap();
+    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+    let shown = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    if bits == 32 {
+        shown.to_string()
+    } else {
+        format!("{shown}/{bits}")
+    }
+}
+
 const ACCEPT_8443: &str =
     "ACCEPT     tcp  --  192.168.86.5         0.0.0.0/0            tcp dpt:8443";
 
@@ -246,7 +261,7 @@ impl Os for Fake {
                 if self.no_insert {
                     return failed("iptables: No chain/target/match by that name.\n");
                 }
-                let line = ours_line(net, port.parse().unwrap());
+                let line = ours_line(&iptables_shows(net), port.parse().unwrap());
                 self.rules.insert(0, line);
                 ok(String::new())
             }
@@ -723,6 +738,21 @@ fn start_adds_no_rule_when_ours_is_there() {
         os.said[0],
         "lumen-remote start: the 8443 rule is already in place"
     );
+
+    // For one address, which iptables lists without /32, and for a network
+    // written with host bits, which it lists cleared.
+    for (allow, shown) in [
+        ("192.168.86.5/32", "192.168.86.5"),
+        ("192.168.86.77/24", NET),
+    ] {
+        let mut os = Fake::installed();
+        let conf = WEB_CONF.replace(&format!("allow {NET}"), &format!("allow {allow}"));
+        os.files.insert(CONF.to_owned(), conf);
+        os.rules = vec![ours_line(shown, 8443)];
+        assert_eq!(start(&mut os), 0, "{:?}", os.warned);
+        assert_eq!(os.rules, [ours_line(shown, 8443)], "{allow}");
+        assert!(!os.log.iter().any(|l| l.starts_with("iptables -I")));
+    }
 }
 
 #[test]
@@ -736,6 +766,20 @@ fn ours_is_a_reject_from_outside_the_network_on_the_port() {
     assert!(!is_ours(&ours_line(NET, 18443), NET));
     assert!(!is_ours(&ours_line("192.168.86.0/25", 8443), NET));
     assert!(!is_ours(&ours_line(NET, 8443), "192.168.86.0/2"));
+    // As iptables lists them: a single address without /32, and a network
+    // with its host bits cleared.
+    let host = "REJECT     tcp  --  !192.168.86.5         0.0.0.0/0            tcp dpt:8443 reject-with icmp-port-unreachable";
+    assert!(is_ours(host, "192.168.86.5/32"));
+    assert!(!is_ours(host, "192.168.86.50/32"));
+    assert!(!is_ours(
+        &ours_line("192.168.86.50", 8443),
+        "192.168.86.5/32"
+    ));
+    assert!(is_ours(&ours_line(NET, 8443), "192.168.86.77/24"));
+    assert!(!is_ours(&ours_line(NET, 8443), "192.168.87.77/24"));
+    assert_eq!(listed("10.1.2.3/8"), "10.0.0.0/8");
+    assert_eq!(listed("10.1.2.3/32"), "10.1.2.3");
+    assert_eq!(listed(NET), NET);
     assert!(!is_ours(
         "ACCEPT     tcp  --  !192.168.86.0/24      0.0.0.0/0            tcp dpt:8443",
         NET

@@ -38,7 +38,7 @@
 //! The logic is here, against [`Os`]. `tv.rs` is the TV behind it, and the
 //! tests (tests.rs) use a fake.
 
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use crate::args::{self, DIR, USER};
@@ -284,11 +284,24 @@ fn names_port(line: &str) -> bool {
         .any(|(at, _)| matches!(line[at + want.len()..].bytes().next(), None | Some(b' ')))
 }
 
+/// `allow` as `iptables -L -n` shows a source: host bits cleared, and no
+/// `/32`. web-start.sh's `ours` looked for it as written, so it missed its
+/// own rule for 192.168.86.5/32 or 192.168.86.5/24.
+fn listed(allow: &str) -> String {
+    match args::Net::parse(allow) {
+        Ok(net) if net.bits == 32 => Ipv4Addr::from(net.addr).to_string(),
+        Ok(net) => format!("{}/{}", Ipv4Addr::from(net.addr), net.bits),
+        Err(_) => allow.to_owned(),
+    }
+}
+
 /// Ours, as web-start.sh's `ours` read `iptables -L INPUT -n`: a REJECT
-/// from outside `allow` on the port. Another rule on the port (an ACCEPT
-/// someone added) doesn't count, and ours goes above it.
+/// from outside `allow` (as [`listed`]) on the port. Another rule on the
+/// port (an ACCEPT someone added) doesn't count, and ours goes above it.
 fn is_ours(line: &str, allow: &str) -> bool {
-    line.starts_with("REJECT ") && line.contains(&format!("!{allow} ")) && names_port(line)
+    line.starts_with("REJECT ")
+        && line.contains(&format!("!{} ", listed(allow)))
+        && names_port(line)
 }
 
 /// Any REJECT on the port, whatever network it names (the home network may
