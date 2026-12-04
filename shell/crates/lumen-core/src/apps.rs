@@ -103,8 +103,14 @@ pub trait Launcher {
         false
     }
 
+    /// How soon `take_relisted` asks for the icon copy again, when nothing
+    /// is on its way now but a later ask may bring a copy.
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// The apps listed again, once, if they were: the same apps, some with
-    /// an icon they lacked.
+    /// an icon they lacked. Called at each pass of the home loop.
     fn take_relisted(&mut self) -> Option<Vec<App>> {
         None
     }
@@ -131,6 +137,10 @@ impl<L: Launcher + ?Sized> Launcher for Box<L> {
 
     fn relist_pending(&self) -> bool {
         (**self).relist_pending()
+    }
+
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        (**self).ask_again_in()
     }
 
     fn take_relisted(&mut self) -> Option<Vec<App>> {
@@ -176,6 +186,8 @@ pub struct MockLauncher {
     privacy_due: Option<Result<State, String>>,
     /// A new list to come, until taken.
     relisted: Option<Vec<App>>,
+    /// When it asks for the icon copy again, as luna's launcher would.
+    ask_again: Option<std::time::Duration>,
 }
 
 impl Default for MockLauncher {
@@ -214,6 +226,7 @@ impl MockLauncher {
             privacy: None,
             privacy_due: None,
             relisted: None,
+            ask_again: None,
         }
     }
 
@@ -221,6 +234,12 @@ impl MockLauncher {
     /// after the first list.
     pub fn with_relisted(mut self, apps: Vec<App>) -> Self {
         self.relisted = Some(apps);
+        self
+    }
+
+    /// An ask for the icon copy again, `wait` from any moment.
+    pub fn with_ask_again(mut self, wait: std::time::Duration) -> Self {
+        self.ask_again = Some(wait);
         self
     }
 
@@ -307,6 +326,10 @@ impl Launcher for MockLauncher {
 
     fn relist_pending(&self) -> bool {
         self.relisted.is_some()
+    }
+
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        self.ask_again
     }
 
     fn take_relisted(&mut self) -> Option<Vec<App>> {

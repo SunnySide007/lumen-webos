@@ -185,9 +185,14 @@ impl<L: Launcher> Shell<L> {
         self.home.set_privacy(reading);
     }
 
-    /// When to look for a new list, if one may come.
+    /// When to look for a new list, if one may come, or to ask lumend for
+    /// the copy again. lumend's word of a copy made unasked waits for the
+    /// loop's next pass (a key, the clock's minute).
     pub(super) fn icons_poll_at(&self, now: Duration) -> Option<Duration> {
-        self.launcher.relist_pending().then_some(now + ICONS_POLL)
+        if self.launcher.relist_pending() {
+            return Some(now + ICONS_POLL);
+        }
+        self.launcher.ask_again_in().map(|wait| now + wait)
     }
 
     /// Gives the tiles the icons a new list brought, if it has come.
@@ -737,6 +742,12 @@ mod tests {
         );
         assert!(!copied.home.is_settled(), "the row draws again");
         assert_eq!(copied.icons_poll_at(ms(10)), None, "once");
+        // An ask again to come wakes the loop for it, and no sooner.
+        let asking = listed(
+            MockLauncher::default().with_ask_again(Duration::from_secs(10)),
+            Duration::ZERO,
+        );
+        assert_eq!(asking.icons_poll_at(ms(10)), Some(ms(10_010)));
     }
 
     #[test]

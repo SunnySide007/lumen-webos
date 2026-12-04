@@ -784,7 +784,9 @@ fn describe_icons(answer: &Result<Icons, String>) -> String {
         Ok(Icons::Recent) => "made moments ago".to_owned(),
         Ok(Icons::Failed(fault)) => format!("FAILED ({fault:?})"),
         Ok(Icons::Off) => "off in lumend.conf".to_owned(),
-        Err(why) => format!("not asked: {why}"),
+        // Sent, and nothing came back in time.
+        Err(why) if why == "no answer" => "asked, no answer in time".to_owned(),
+        Err(why) => format!("no answer: {why}"),
     }
 }
 
@@ -799,6 +801,23 @@ fn wants_relist(answer: &Result<Icons, String>, listed_with_copy: bool) -> bool 
     }
 }
 
+/// How long after each answer that says nothing of a copy the launcher
+/// asks again: lumend missing or refusing (a socket made again as the
+/// shell starts), silent, or another copy under way. Then it stops; lumend
+/// still says unasked when a copy changes Lumen's folder.
+const ASK_AGAIN: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+];
+
+/// Whether an answer to `icons` is worth asking again: one that said
+/// nothing of the copy. A copy that failed, or `icons` off, is lumend's to
+/// try again, and it says when one works.
+fn wants_ask_again(answer: &Result<Icons, String>) -> bool {
+    matches!(answer, Err(_) | Ok(Icons::Busy))
+}
+
 /// Lists and launches through luna, and asks lumend for the icon copy and
 /// the Privacy panel's read.
 pub struct LunaLauncher<B: Bus = Ls2> {
@@ -809,10 +828,14 @@ pub struct LunaLauncher<B: Bus = Ls2> {
     /// The icon copy's folder: `ICON_COPY`, but for tests.
     icon_copy: PathBuf,
     lumend: Box<dyn Link>,
-    /// Whether the copy was asked for: once, after the first list.
+    /// Whether the copy was asked for: after the first list, and again
+    /// (`ASK_AGAIN`) after an answer that said nothing of it.
     icons_asked: bool,
     /// The copy's answer is still to come.
     icons_waiting: bool,
+    /// When to ask for the copy again, and how many times it was.
+    ask_again_at: Option<Instant>,
+    asked_again: usize,
     /// Whether the last list took icons from a copy.
     listed_with_copy: bool,
     /// The list made again once the copy changed, on its way.
@@ -837,6 +860,8 @@ impl<B: Bus> LunaLauncher<B> {
             lumend,
             icons_asked: false,
             icons_waiting: false,
+            ask_again_at: None,
+            asked_again: 0,
             listed_with_copy: false,
             relist: None,
             privacy_asked: false,
@@ -863,12 +888,30 @@ impl<B: Bus> LunaLauncher<B> {
             listed.skipped.inputs
         );
         self.listed_with_copy = listed.copy;
-        self.params = listed
-            .entries
-            .iter()
-            .map(|e| (e.app.id.clone(), e.params.clone()))
-            .collect();
+        // A tile a later list lacks stays on the home (`Home::set_icons`
+        // takes nothing away), so it keeps the parameters it had.
+        self.params.extend(
+            listed
+                .entries
+                .iter()
+                .map(|e| (e.app.id.clone(), e.params.clone())),
+        );
         listed.entries.into_iter().map(|e| e.app).collect()
+    }
+
+    /// Asks for the copy, its answer to come through `hear_lumend`.
+    fn ask_icons(&mut self) {
+        self.icons_asked = true;
+        self.icons_waiting = true;
+        self.lumend.ask(Ask::Icons);
+    }
+
+    /// Asks again once `ASK_AGAIN` says, if it says so still.
+    fn ask_again_if_due(&mut self, now: Instant) {
+        if self.ask_again_at.is_some_and(|at| at <= now) && !self.icons_waiting {
+            self.ask_again_at = None;
+            self.ask_icons();
+        }
     }
 }
 
@@ -886,7 +929,19 @@ impl<B: Bus + Send + 'static> LunaLauncher<B> {
                     info!("lumend icons: {}", describe_icons(&icons));
                     if wants_relist(&icons, self.listed_with_copy) {
                         self.start_relist();
+                    } else if wants_ask_again(&icons) {
+                        match ASK_AGAIN.get(self.asked_again) {
+                            Some(wait) => {
+                                self.asked_again += 1;
+                                self.ask_again_at = Some(Instant::now() + *wait);
+                            }
+                            None => info!("lumend icons: asked enough; lumend says when it copies"),
+                        }
                     }
+                }
+                Answer::NewCopy(made) => {
+                    info!("lumend icons: {}, unasked", describe_icons(&Ok(made)));
+                    self.start_relist();
                 }
             }
         }
@@ -914,15 +969,13 @@ impl<B: Bus + Send + 'static> LunaLauncher<B> {
 }
 
 impl<B: Bus + Send + 'static> Launcher for LunaLauncher<B> {
-    /// The tiles (`list_all`). After the first list it asks lumend, once,
-    /// for the icon copy; a new one makes a new list (`take_relisted`).
+    /// The tiles (`list_all`). After the first list it asks lumend for the
+    /// icon copy; a new one makes a new list (`take_relisted`).
     fn list(&mut self) -> Result<Vec<App>, LaunchError> {
         let listed = list_all(&*self.bus, &self.icon_copy).map_err(LaunchError)?;
         let apps = self.take_list(listed, "");
         if !self.icons_asked {
-            self.icons_asked = true;
-            self.icons_waiting = true;
-            self.lumend.ask(Ask::Icons);
+            self.ask_icons();
         }
         Ok(apps)
     }
@@ -951,8 +1004,16 @@ impl<B: Bus + Send + 'static> Launcher for LunaLauncher<B> {
         self.icons_waiting || self.relist.is_some()
     }
 
+    fn ask_again_in(&self) -> Option<Duration> {
+        self.ask_again_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Also hears lumend (a copy it made unasked) and asks again when due,
+    /// at each pass of the home loop.
     fn take_relisted(&mut self) -> Option<Vec<App>> {
         self.hear_lumend();
+        self.ask_again_if_due(Instant::now());
         let listed = match self.relist.as_ref()?.try_recv() {
             Ok(listed) => listed,
             Err(TryRecvError::Empty) => return None,
@@ -1649,7 +1710,7 @@ mod tests {
                 "{answer:?} {listed_with_copy}"
             );
         }
-        // Without lumend the list stands as it was, and nothing more comes.
+        // Without lumend the list stands as it was, until an ask again.
         let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
         assert_eq!(launcher.list().unwrap().len(), 11);
         link.answer(Answer::Icons(Err("no lumend".to_owned())));
@@ -1674,7 +1735,112 @@ mod tests {
         );
         assert_eq!(
             describe_icons(&Err("no lumend".to_owned())),
-            "not asked: no lumend"
+            "no answer: no lumend"
+        );
+        assert_eq!(
+            describe_icons(&Err("no answer".to_owned())),
+            "asked, no answer in time"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_says_nothing_of_the_copy_is_asked_again_a_few_times() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        // No lumend, busy, silent, refused: asked again after 10, 30 and
+        // 90 s, then no more.
+        for (n, (answer, wait)) in [
+            (Err("no lumend".to_owned()), 10),
+            (Ok(Icons::Busy), 30),
+            (Err("no answer".to_owned()), 90),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            link.answer(Answer::Icons(answer));
+            assert_eq!(launcher.take_relisted(), None);
+            assert!(!launcher.relist_pending());
+            let due = launcher.ask_again_in().expect("asked again");
+            assert!(due <= Duration::from_secs(wait), "{due:?}");
+            assert!(due > Duration::from_secs(wait - 1), "{due:?}");
+            assert_eq!(link.asked().len(), n + 1, "not before it is due");
+            launcher.ask_again_at = Some(Instant::now());
+            assert_eq!(launcher.take_relisted(), None);
+            assert_eq!(link.asked().len(), n + 2);
+            assert!(launcher.relist_pending(), "its answer is to come");
+            assert_eq!(launcher.ask_again_in(), None);
+        }
+        link.answer(Answer::Icons(Err("lumend refused".to_owned())));
+        assert_eq!(launcher.take_relisted(), None);
+        assert_eq!(launcher.ask_again_in(), None, "asked enough");
+        assert_eq!(link.asked().len(), 4);
+        // A copy that failed, or icons off, is lumend's to try again.
+        for answer in [Icons::Failed(lumend_proto::IconsFault::Folders), Icons::Off] {
+            let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+            launcher.list().unwrap();
+            link.answer(Answer::Icons(Ok(answer)));
+            assert_eq!(launcher.take_relisted(), None);
+            assert_eq!(launcher.ask_again_in(), None, "{answer:?}");
+            assert!(!launcher.relist_pending());
+        }
+        // An ask again that finds the copy made moments ago lists again.
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Busy)));
+        launcher.take_relisted();
+        launcher.ask_again_at = Some(Instant::now());
+        launcher.take_relisted();
+        link.answer(Answer::Icons(Ok(Icons::Recent)));
+        assert_eq!(relisted(&mut launcher).len(), 11);
+    }
+
+    #[test]
+    fn lumends_word_of_a_copy_made_unasked_brings_a_new_list() {
+        let copy = temp_dir("unasked").join("lg-icons");
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), &copy);
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        assert_eq!(launcher.take_relisted(), None);
+        assert!(!launcher.relist_pending(), "nothing more to wait for");
+        // Later the walk makes the copy, and lumend says so.
+        let netflix = touch(
+            &copy,
+            "/media/cryptofs/apps/usr/palm/applications/netflix/LARGE_APP_ICON.png",
+        );
+        link.answer(Answer::NewCopy(Icons::Changed {
+            copied: 1,
+            refused: 0,
+        }));
+        let apps = relisted(&mut launcher);
+        assert_eq!(icon_of(&apps, "netflix"), Some(netflix));
+        assert_eq!(link.asked(), [Ask::Icons], "nothing asked for it");
+        let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+    }
+
+    #[test]
+    fn a_tile_a_later_list_lacks_keeps_its_launch_parameters() {
+        let points = |list: Value| {
+            FakeBus::b9().answering(
+                LIST_LAUNCH_POINTS,
+                Ok(json!({ "returnValue": true, "launchPoints": list })),
+            )
+        };
+        let mut launcher = on_fake(points(json!([
+            { "id": "netflix", "title": "Netflix", "params": { "contentTarget": "x" } },
+        ])));
+        launcher.list().unwrap();
+        let later = list_all(&points(json!([])), Path::new("/nonexistent")).unwrap();
+        launcher.take_list(later, "listed again: ");
+        launcher.launch(&AppId::new("netflix")).unwrap();
+        let sent = launcher.bus.sent.lock().unwrap();
+        assert_eq!(
+            sent.last(),
+            Some(&(
+                LAUNCH.to_owned(),
+                json!({ "id": "netflix", "params": { "contentTarget": "x" } })
+            ))
         );
     }
 

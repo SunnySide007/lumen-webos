@@ -592,6 +592,10 @@ impl Launcher for SharedLauncher {
         self.mock.borrow().relist_pending()
     }
 
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        self.mock.borrow().ask_again_in()
+    }
+
     fn take_relisted(&mut self) -> Option<Vec<App>> {
         self.mock.borrow_mut().take_relisted()
     }

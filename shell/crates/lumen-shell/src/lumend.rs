@@ -8,9 +8,10 @@
 //! one is made again at the next ask. Its own thread does it all, so the
 //! home loop never waits: an ask returns at once, and its answer comes
 //! later from [`Link::answers`], an error included. Every ask is answered
-//! once, within its deadline: lumend absent, refusing, silent or speaking
-//! anything but the protocol is an error, and the shell goes on without
-//! the copy's icons or the Privacy panel.
+//! once, within its deadline, the connect too: lumend absent, refusing,
+//! silent or speaking anything but the protocol is an error, and the shell
+//! goes on without the copy's icons or the Privacy panel. lumend may also
+//! say unasked that a copy changed Lumen's folder ([`Answer::NewCopy`]).
 
 use lumend_proto::{Icons, Status};
 
@@ -28,6 +29,9 @@ pub enum Ask {
 pub enum Answer {
     Status(Result<Status, String>),
     Icons(Result<Icons, String>),
+    /// lumend's word, unasked, that a copy the shell did not ask for (the
+    /// walk's after an install, the bus's) changed Lumen's folder.
+    NewCopy(Icons),
 }
 
 impl Answer {
@@ -86,14 +90,15 @@ mod socket {
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
     use std::time::{Duration, Instant};
 
-    use lumend_proto::{Reply, Request, SOCKET_IN_JAIL, VERSION, read_line, unix};
+    use lumend_proto::{Icons, Reply, Request, SOCKET_IN_JAIL, VERSION, read_line, unix};
 
     use super::{Answer, Ask, Link};
     use crate::info;
 
     /// The longest a `status` may take: lumend runs `iptables` and four
-    /// `initctl status` for it, each with a deadline of its own.
-    const STATUS_WAIT: Duration = Duration::from_secs(15);
+    /// `initctl status` for it, each with a deadline of its own (5 s), one
+    /// after another.
+    const STATUS_WAIT: Duration = Duration::from_secs(30);
     /// The longest an `icons` may take: a first copy reads every icon, and
     /// one under way answers it too.
     const ICONS_WAIT: Duration = Duration::from_secs(60);
@@ -101,6 +106,10 @@ mod socket {
     const CONNECT_WAIT: Duration = Duration::from_secs(2);
     /// Asks waiting at once: the launcher makes one of each kind at most.
     const MAX_PENDING: usize = 4;
+
+    /// How the thread reaches the socket: `unix::connect_checked`, but for
+    /// tests.
+    type Dial = fn(&Path, u32, Duration) -> std::io::Result<UnixStream>;
 
     /// What lumend's thread waits on: the launcher's asks, and the lines the
     /// connection's reader passes on, by the connection they came from.
@@ -117,6 +126,7 @@ mod socket {
         path: PathBuf,
         /// The uid that must hold the socket's other end: root.
         expect_uid: u32,
+        dial: Dial,
         to_worker: Option<Sender<Msg>>,
         from_worker: Option<Receiver<Answer>>,
         /// Asks that failed before reaching the thread.
@@ -133,6 +143,7 @@ mod socket {
             Self {
                 path: path.to_owned(),
                 expect_uid,
+                dial: unix::connect_checked,
                 to_worker: None,
                 from_worker: None,
                 failed: Vec::new(),
@@ -143,16 +154,13 @@ mod socket {
             if self.to_worker.is_none() {
                 let (to_worker, msgs) = mpsc::channel();
                 let (answers, from_worker) = mpsc::channel();
-                let mut worker = Worker {
-                    path: self.path.clone(),
-                    expect_uid: self.expect_uid,
-                    msgs: to_worker.clone(),
+                let mut worker = Worker::new(
+                    &self.path,
+                    self.expect_uid,
+                    to_worker.clone(),
                     answers,
-                    conn: None,
-                    next_conn: 0,
-                    pending: VecDeque::new(),
-                    late: Vec::new(),
-                };
+                    self.dial,
+                );
                 std::thread::Builder::new()
                     .name("lumend".to_owned())
                     .stack_size(128 << 10)
@@ -226,6 +234,10 @@ mod socket {
     struct Worker {
         path: PathBuf,
         expect_uid: u32,
+        dial: Dial,
+        /// A connect that did not end within `CONNECT_WAIT` (lumend not
+        /// accepting): while it hangs, asks fail at once and start no other.
+        dialing: Option<Receiver<std::io::Result<UnixStream>>>,
         /// For the readers it starts.
         msgs: Sender<Msg>,
         answers: Sender<Answer>,
@@ -240,6 +252,27 @@ mod socket {
     }
 
     impl Worker {
+        fn new(
+            path: &Path,
+            expect_uid: u32,
+            msgs: Sender<Msg>,
+            answers: Sender<Answer>,
+            dial: Dial,
+        ) -> Self {
+            Self {
+                path: path.to_owned(),
+                expect_uid,
+                dial,
+                dialing: None,
+                msgs,
+                answers,
+                conn: None,
+                next_conn: 0,
+                pending: VecDeque::new(),
+                late: Vec::new(),
+            }
+        }
+
         fn run(&mut self, msgs: &Receiver<Msg>) {
             loop {
                 let next = self.pending.iter().map(|(_, at)| *at).min();
@@ -304,20 +337,52 @@ mod socket {
             }
         }
 
+        /// The socket's stream, within `CONNECT_WAIT`. A connect blocks while
+        /// lumend's backlog is full, so it runs on a thread of its own; one
+        /// that hangs is kept, and no other starts until it ends.
+        fn dial(&mut self) -> Result<UnixStream, String> {
+            const UNREACHABLE: &str = "lumend unreachable";
+            if let Some(dialing) = &self.dialing {
+                if matches!(dialing.try_recv(), Err(TryRecvError::Empty)) {
+                    return Err(UNREACHABLE.to_owned());
+                }
+                // It ended at last; what it made, if anything, is dropped.
+                self.dialing = None;
+            }
+            let (done, dialing) = mpsc::channel();
+            let (dial, path, uid) = (self.dial, self.path.clone(), self.expect_uid);
+            std::thread::Builder::new()
+                .name("lumend-dial".to_owned())
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    let _ = done.send(dial(&path, uid, CONNECT_WAIT));
+                })
+                .map_err(|e| format!("no thread: {e}"))?;
+            let dialed = match dialing.recv_timeout(CONNECT_WAIT) {
+                Ok(dialed) => dialed,
+                Err(RecvTimeoutError::Timeout) => {
+                    info!("lumend: no connection within {CONNECT_WAIT:?}");
+                    self.dialing = Some(dialing);
+                    return Err(UNREACHABLE.to_owned());
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(UNREACHABLE.to_owned()),
+            };
+            dialed.map_err(|e| {
+                info!("lumend: not connected: {e}");
+                match e.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                        "no lumend".to_owned()
+                    }
+                    std::io::ErrorKind::PermissionDenied => "not lumend".to_owned(),
+                    _ => UNREACHABLE.to_owned(),
+                }
+            })
+        }
+
         /// A connection whose other end is root, greeted, with its reader
         /// started.
         fn connect(&mut self) -> Result<Conn, String> {
-            let stream =
-                unix::connect_checked(&self.path, self.expect_uid, CONNECT_WAIT).map_err(|e| {
-                    info!("lumend: not connected: {e}");
-                    match e.kind() {
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                            "no lumend".to_owned()
-                        }
-                        std::io::ErrorKind::PermissionDenied => "not lumend".to_owned(),
-                        _ => "lumend unreachable".to_owned(),
-                    }
-                })?;
+            let stream = self.dial()?;
             let reading = stream.try_clone().map_err(|e| e.to_string())?;
             let mut reader = BufReader::new(reading);
             let hello = (&stream)
@@ -386,11 +451,26 @@ mod socket {
             if let Some(at) = self.pending.iter().position(|(ask, _)| *ask == kind) {
                 self.pending.remove(at);
                 self.answer(answer);
-            } else if let Some(at) = self.late.iter().position(|ask| *ask == kind) {
+                return;
+            }
+            let late = self.late.iter().position(|ask| *ask == kind);
+            if let Some(at) = late {
                 self.late.remove(at);
-            } else {
-                info!("lumend: an answer nothing asked for: {line}");
-                self.lost("lumend's answers were out of turn");
+            }
+            match answer {
+                // A copy that changed Lumen's folder, told unasked, or the
+                // late answer to an ask given up: the shell lists again.
+                Answer::Icons(Ok(made @ Icons::Changed { .. })) => {
+                    self.answer(Answer::NewCopy(made));
+                }
+                // Any other late answer, or a word on a copy unasked that
+                // changed nothing, is dropped.
+                Answer::Icons(_) => {}
+                _ if late.is_some() => {}
+                _ => {
+                    info!("lumend: an answer nothing asked for: {line}");
+                    self.lost("lumend's answers were out of turn");
+                }
             }
         }
 
@@ -682,19 +762,17 @@ mod socket {
             let (to_worker, msgs) = mpsc::channel();
             let (answers, from_worker) = mpsc::channel();
             let (ours, theirs) = UnixStream::pair().unwrap();
-            let mut worker = Worker {
-                path: PathBuf::new(),
-                expect_uid: 0,
-                msgs: to_worker.clone(),
+            let mut worker = Worker::new(
+                Path::new(""),
+                0,
+                to_worker.clone(),
                 answers,
-                conn: Some(Conn {
-                    id: 1,
-                    stream: ours,
-                }),
-                next_conn: 1,
-                pending: VecDeque::new(),
-                late: Vec::new(),
-            };
+                unix::connect_checked,
+            );
+            worker.conn = Some(Conn {
+                id: 1,
+                stream: ours,
+            });
             worker.ask(Ask::Status);
             let mut sent = String::new();
             BufReader::new(&theirs).read_line(&mut sent).unwrap();
@@ -710,11 +788,67 @@ mod socket {
             worker.line(Reply::Status(Status::default()).line().trim_end());
             assert!(from_worker.try_recv().is_err());
             assert!(worker.conn.is_some());
-            // An answer nobody owes ends it.
+            // A word on a copy nobody asked for: one that changed Lumen's
+            // folder is news, one that didn't is dropped.
             worker.line("icons unchanged");
+            worker.line("icons changed 30 0");
+            assert_eq!(
+                from_worker.try_recv(),
+                Ok(Answer::NewCopy(Icons::Changed {
+                    copied: 30,
+                    refused: 0
+                }))
+            );
+            assert!(from_worker.try_recv().is_err());
+            assert!(worker.conn.is_some());
+            // So is a copy's late answer that changed it.
+            worker.ask(Ask::Icons);
+            worker.pending[0].1 = Instant::now();
+            worker.overdue();
+            assert_eq!(
+                from_worker.try_recv(),
+                Ok(Answer::Icons(Err("no answer".to_owned())))
+            );
+            worker.line("icons changed 1 2");
+            assert_eq!(
+                from_worker.try_recv(),
+                Ok(Answer::NewCopy(Icons::Changed {
+                    copied: 1,
+                    refused: 2
+                }))
+            );
+            // A status nobody owes ends it.
+            worker.line(Reply::Status(Status::default()).line().trim_end());
             assert!(worker.conn.is_none());
             drop(to_worker);
             drop(msgs);
+        }
+
+        /// A connect that never ends, as to a lumend whose backlog is full.
+        fn hangs(_: &Path, _: u32, _: Duration) -> std::io::Result<UnixStream> {
+            std::thread::sleep(Duration::from_secs(5));
+            Err(std::io::Error::other("gave up"))
+        }
+
+        #[test]
+        fn a_connect_that_hangs_fails_its_ask_in_time_and_starts_no_other() {
+            let mut link = Lumend::at(Path::new("/nonexistent"), 0);
+            link.dial = hangs;
+            let started = Instant::now();
+            link.ask(Ask::Status);
+            assert_eq!(
+                wait(&mut link, 1),
+                [Answer::Status(Err("lumend unreachable".to_owned()))]
+            );
+            assert!(started.elapsed() < CONNECT_WAIT + Duration::from_secs(1));
+            // The next fails at once while the first still hangs.
+            let again = Instant::now();
+            link.ask(Ask::Icons);
+            assert_eq!(
+                wait(&mut link, 1),
+                [Answer::Icons(Err("lumend unreachable".to_owned()))]
+            );
+            assert!(again.elapsed() < Duration::from_millis(500));
         }
 
         #[test]
