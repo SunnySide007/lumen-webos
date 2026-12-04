@@ -6,8 +6,13 @@ lumend, build f5419d9 on the Wayland path. The lines after the crossfade
 are added to show where the window ends.
 """
 
+import contextlib
+import io
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bench'))
@@ -87,6 +92,60 @@ class Cut(unittest.TestCase):
     def test_no_relaunch_after_the_press(self):
         out = front.cut(LOG, PRESS + 10)
         self.assertEqual(out, {'complete': False, 'error': 'no relaunch after the press'})
+
+
+class Combine(unittest.TestCase):
+    """The summary `tools/bench.sh front` writes: the trips' medians, the
+    platform of the shell's start (start.log), the pattern."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.trips = []
+        for n, press in [(1, PRESS), (2, PRESS + 0.004), (3, PRESS + 10)]:
+            path = os.path.join(self.dir, f'front{n}.json')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(front.cut(LOG, press), f)
+            self.trips.append(path)
+        self.start = os.path.join(self.dir, 'start.log')
+        with open(self.start, 'w', encoding='utf-8') as f:
+            f.write('[1794287600.100] platform: wayland (from the options)\n'
+                    '[1794287600.540] start: wayland 41, gl 95, renderer 130, assets 310, '
+                    'apps 360, first frame 436 ms\n')
+
+    def combine(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = front.main(['combine', *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_the_platform_is_the_starts(self):
+        rc, out, _ = self.combine('--start', self.start, *self.trips[:2])
+        self.assertEqual(rc, 0)
+        s = json.loads(out)
+        self.assertEqual((s['pattern'], s['platform'], s['runs']), ('front', 'wayland', 2))
+        self.assertEqual((s['target5_ms'], s['fade_skipped'], s['slow_frames']), (196, 6, 4))
+        self.assertTrue(s['complete'])
+
+    def test_without_a_start_no_platform_and_a_trip_with_no_fade_is_not_complete(self):
+        rc, out, _ = self.combine(*self.trips)
+        self.assertEqual(rc, 0)
+        s = json.loads(out)
+        self.assertNotIn('platform', s)
+        self.assertFalse(s['complete'])
+        self.assertEqual(s['runs'], 3)
+
+    def test_a_trip_of_another_platform_is_refused(self):
+        with open(self.trips[0], 'w', encoding='utf-8') as f:
+            json.dump(dict(front.cut(LOG, PRESS), platform='sdl'), f)
+        rc, out, err = self.combine('--start', self.start, *self.trips[:2])
+        self.assertEqual(rc, 7)
+        self.assertEqual(out, '')
+        self.assertIn('front1.json sdl', err)
+
+    def test_odd_arguments(self):
+        self.assertEqual(self.combine('--from', 'x', *self.trips)[0], 2)
+        self.assertEqual(self.combine('--start', self.start)[0], 2)
 
 
 if __name__ == '__main__':

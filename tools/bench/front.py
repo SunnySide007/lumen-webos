@@ -2,7 +2,12 @@
 """The bench's "coming back in front" numbers (docs/device/bench.md).
 
     front.py cut PRESS LOG          one Home press back to Lumen, as JSON
-    front.py combine RUN.json ...   the median of the runs, as JSON
+    front.py combine [--start LOG] RUN.json ...
+                                    the median of the runs, as JSON, of
+                                    the `front` pattern, with the platform
+                                    of LOG's start line (the shell's start
+                                    before the trips); exit 7 for runs of
+                                    more than one platform, as gate.py's
 
 `cut` reads the shell's own log from a robot Home press (PRESS, epoch
 seconds on the TV's clock) with another app in front. Its window runs from
@@ -19,6 +24,11 @@ takes the shell's own lines and computes no frame time itself:
 
 A window with no crossfade line says so (`"complete": false`) and gives
 what it found up to the log's end.
+
+A trip's log starts at the press, so it holds no `start:` line: the
+platform comes from the shell's start, which `tools/bench.sh front` saves
+as start.log. gate.py's `check` gates the summary against a baseline of
+the same pattern and platform (docs/device/bench.md, "The speed gate").
 """
 
 import json
@@ -113,8 +123,19 @@ def main(argv):
             print(json.dumps(cut(f.read(), float(argv[1])), indent=2, sort_keys=True))
         return 0
     if len(argv) >= 2 and argv[0] == 'combine':
-        runs = [json.loads(gate.read(p)) for p in argv[1:]]
-        out = gate.combine(runs)
+        opts, paths = gate.flags(argv[1:], ('--start',))
+        if opts is None or not paths:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+        platform = gate.platform_from_log(gate.read(opts['--start'])) if '--start' in opts else None
+        runs = [json.loads(gate.read(p)) for p in paths]
+        try:
+            out = gate.combine(runs, pattern='front', platform=platform,
+                               names=[os.path.basename(p) for p in paths])
+        except gate.Mixed as e:
+            print(f'front.py combine: {e}', file=sys.stderr)
+            return gate.NOT_COMPARABLE
+        # gate.py's rerun says the same.
         out['complete'] = all(r.get('complete') for r in runs)
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0

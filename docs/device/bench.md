@@ -62,13 +62,26 @@ are layout only.
 The report goes to `tools/out/bench/<UTC stamp>-<name>/`: `run.txt` (commit,
 build, parameters, model and firmware), each run's log, frame-stats output,
 the robot's lines and screenshots, `run<N>.json`, `summary.json` (the
-median of the runs) and `gate.md`.
+median of the runs) and `gate.md`. Each `run<N>.json` carries the run's
+platform, from the shell's own `start: wayland N` or `start: sdl N` line
+([look-and-feel.md, "Log lines"](../specs/look-and-feel.md#log-lines)),
+which it writes after any fallback from Wayland to SDL. Since M4 every IPK
+carries the Wayland `platform` file (the Makefile's `PLATFORM ?=
+wayland`), so a run without `--params` is on the Wayland path unless the
+shell fell back; `--params '{"platform":"sdl"}'` measures SDL's.
 
 ## App launch times and target 5
 
-`tools/bench.sh apps` (in a lab window) takes each app, by default Netflix,
+`tools/bench.sh apps` (in a lab window) first launches the shell afresh,
+with `--params` if given plus `"saver":"hold"` and `"exitAfter"`, and
+waits for its first frame: its start line (`start.log`) names the platform
+every Home press comes back to. Then it takes each app, by default Netflix,
 YouTube and plx-native, through: a cold launch (closed first if it runs),
-5 s in front, a robot Home press, then a warm launch and Home again.
+5 s in front, a robot Home press, then a warm launch and Home again. An
+HDMI input it took the screen from in the weekday slot is launched again
+at the end, as after `run`. `summary.json` holds the presses' medians
+(pattern `apps`), and the gate runs against `baseline-apps.json` ("The
+speed gate" below); a press that failed counts as one not measured.
 
 * **Launch time** runs from the launch call to the app manager naming the
   app as the one in front, polled about every 50 ms on the TV's
@@ -111,10 +124,11 @@ shell frees it while hidden) and fades in over the gradient.
    and the run ends like any other (the last good build back, a plain
    relaunch, the HDMI input back in front).
 
-The report holds `front<N>.log`, `front<N>.json`, `summary.json` (the
-medians) and, in `run.txt`, the apps running behind Lumen. There is no
-gate for this pattern yet: its first numbers are the baseline a limit will
-come from.
+The report holds `start.log`, `front<N>.log`, `front<N>.json`,
+`summary.json` (the medians, pattern `front`, with the platform of the
+start's own line, since a trip's log starts at the press) and, in
+`run.txt`, the apps running behind Lumen. The gate then runs against
+`baseline-front.json` ("The speed gate" below).
 
 ## The lean track
 
@@ -218,17 +232,81 @@ shown, each 17 to 18 ms after the key).
 
 ## The speed gate
 
-`tools/bench.sh gate DIR` (and the end of every run) compares the run's
-`summary.json` with `tools/out/bench/baseline.json`, the last good build's.
-The limits are the plan's, to be tuned once the noise between runs is known:
+`tools/bench.sh gate DIR` (and the end of every `run`, `front` and `apps`)
+compares the report's `summary.json` with the last good build's baseline
+of the same pattern, in `tools/out/bench/`:
 
-| Limit | Allowed |
-|---|---|
-| Average frame while moving | at most the baseline + 0.3 ms, and at most 17.2 ms |
-| Vsyncs skipped per 10 s of motion | at most max(12, 1.5 × the baseline's) |
-| Start-up to the first frame | at most 600 ms |
-| RSS after 5 min settled | at most the baseline + 5 MB |
-| Home press to Lumen (target 5) | from the new method, once measured |
+| Pattern | Baseline | Its summary's `pattern` |
+|---|---|---|
+| `run` (the robot's moves: home, Pages, Control Center) | `baseline.json` | none |
+| `front` (coming back in front) | `baseline-front.json` | `front` |
+| `apps` (target 5 after each app) | `baseline-apps.json` | `apps` |
+
+A baseline is a passing report's `summary.json`, copied there by the
+builder with the build's `last-good` ([build.md, "The TV"](../build.md#the-tv)):
+both move only after a passing gate. With no baseline of its pattern yet,
+`front` and `apps` say so, and their first summary is the one to copy.
+`gate DIR BASE` names another baseline.
+
+**One platform a gate.** A summary carries the platform of its runs, and
+the gate compares only a summary and a baseline of the same pattern and
+the same platform. `combine` refuses runs of more than one platform (or
+one that says none beside others that say one), and `check` refuses a
+summary whose platform differs from the baseline's, or that either one
+lacks, or an older summary that joined two (`sdl,wayland`). A refusal is
+one line, `not comparable: <why>`, in place of the table, with its own
+exit status, 7, where a failed limit is 1 and a pass 0. Why: on the B9 the
+same build read 17.00 ms on the Wayland path and 16.70 ms on SDL
+(2026-11-10, "Measured" below), so Wayland's average sits right at SDL's
+limit of 16.70 + 0.3 ms, and a gate across the two paths says nothing about
+the build.
+
+**Rebuilding a report's numbers.** `tools/bench.sh gate --rerun DIR [BASE]`
+(or `python3 -I tools/bench/gate.py rerun DIR`) makes `run<N>.json`,
+`front<N>.json` or `home-*.json` again from the logs the report saved, and
+then `summary.json`, before it gates, so a report whose summary says no
+platform gains it without being measured again. `run`'s `run<N>.json` has
+carried the platform of its start line since the bench began (5d3ac55,
+2026-11-08), so a `run` baseline measured before M4 merged has it, unless
+its runs mixed two; `front` summaries had none before M4, and `apps` wrote
+no summary. A run's numbers come from its saved `run<N>-stats.txt`
+(frame-stats.sh's output at the time), its log and its
+`run<N>-play.jsonl` and `run<N>-proc.txt`; a trip's from its log, the
+robot's press in `front<N>-home.jsonl` or `home-*.jsonl`, and the platform
+from `start.log` (an `apps` report from before M4 has none, so it stays
+without one). A rerun that finds runs of two platforms writes no summary
+(exit 7).
+
+The limits are the plan's, and M4's, to be tuned once the noise between
+runs is known:
+
+| Pattern | Limit | Allowed |
+|---|---|---|
+| `run` | Average frame while moving | at most the baseline + 0.3 ms, and at most 17.2 ms |
+| `run` | Vsyncs skipped per 10 s of motion | at most max(12, 1.5 × the baseline's) |
+| `run` | Start-up to the first frame | at most 600 ms |
+| `run` | RSS after 5 min settled | at most the baseline + 5 MB |
+| `apps`, `front` | Home press to Lumen (target 5), the median of the presses | at most the baseline + 30 ms, and at most 250 ms |
+| `apps`, `front` | Home presses measured | every one |
+| `front` | Vsyncs skipped in the fade, the median of the trips | at most the baseline + 2, and at most 4 |
+| `front` | Slow frames from the relaunch to 2 s after the fade, the median | at most the baseline + 1, and at most 2 |
+| `front` | Trips that reached the fade to the hero | every one |
+
+Where M4's limits come from (all on the B9, OLED55B9PUA, firmware
+05.50.00, with the robot's 180 ms hold, "Measured" below):
+
+* **Target 5** read 216 to 229 ms after each app on SDL (`apps`,
+  2026-11-08), 194 to 229 ms with `lumend`'s hidden shell on Wayland, and
+  192 to 230 ms coming back in front (2026-11-10): 12 to 50 ms after the
+  release. The first press after a hidden start was the slowest (222 and
+  229 ms, against 194 to 198 ms after), so a baseline + 30 ms passes that
+  spread; 250 ms is the hold plus 70 ms after the release, 20 ms above the
+  slowest press seen. A press not measured fails, as any number does.
+* **Coming back in front** at a433623 (merged): 2 vsyncs skipped in the
+  fade and at most one slow frame; 50e27b6 read 1 and none. Before the fix
+  the fade skipped a median of 8 or 9 vsyncs (7 to 10 a trip), with 3 or 4
+  slow frames a trip (57c4831, f6d2025), which both limits fail, whatever
+  the baseline.
 
 A number that either side lacks fails, so nothing passes unmeasured. The
 RSS row is for `--settle` runs only, the ones that read memory; a settled
@@ -317,7 +395,10 @@ from its release); after a reboot, 229, 195 and 198 ms (49, 15 and 18 ms).
 The first press after a hidden start is the slower one: its frame takes
 31 to 33 ms where the later ones take 2 to 5 ms. After that boot lumend
 started the shell 157 s in: it waits two minutes for an app to come in
-front, and the input was in front before lumend was up.
+front, and the input was in front before lumend was up. (M4: lumend now
+asks the app manager what runs and what is in front when its bus comes
+up, about 37 s into a boot, and starts the shell then; keeper.rs. Not yet
+measured on the TV.)
 
 The six design notes, 90a3880, every run with 30 of 30 icons: home, full
 look 17.04 ms and 1.34 skipped per 10 s, start-up 551 ms; pages-43s

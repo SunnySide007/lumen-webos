@@ -265,6 +265,98 @@ EOF
     [ "$(cat "$LUMEN_BENCH_LOCK/pid")" != 999999 ]
 }
 
+@test "apps refuses odd options before it reaches the TV" {
+    run sh "$BENCH" apps --apps "netflix $APP"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--apps: plain app ids other than Lumen's"* ]]
+    run sh "$BENCH" apps --apps ''
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"at least one app"* ]]
+    run sh "$BENCH" apps --params '[1]'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--params must be one JSON object"* ]]
+    run sh "$BENCH" apps --frobnicate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unknown option for apps"* ]]
+}
+
+# A summary or baseline of the run pattern: platform, average frame,
+# skipped per 10 s, start-up.
+summary() {
+    printf '{"platform": "%s", "avg_frame_ms": %s, "skipped_per_10s": %s, "startup_ms": %s}\n' "$@"
+}
+
+@test "gate passes, fails, or says the two do not compare, each with its own status" {
+    mkdir "$TMP/report"
+    summary wayland 17.00 1.30 440 >"$TMP/report/summary.json"
+    summary wayland 16.95 1.00 450 >"$TMP/wayland.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/wayland.json"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"| average frame (ms) | 17.00 | 17.20 | pass |"* ]]
+    summary wayland 16.60 1.00 450 >"$TMP/wayland.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/wayland.json"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"| average frame (ms) | 17.00 | 16.90 | FAIL |"* ]]
+    # Wayland's 17.00 ms sits inside SDL's 16.70 + 0.3 ms: refused, not passed.
+    summary sdl 16.70 0.45 562 >"$TMP/sdl.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/sdl.json"
+    [ "$status" -eq 7 ]
+    [ "$output" = "not comparable: the summary is on wayland and the baseline on sdl: a gate across platforms means nothing" ]
+    echo '{"avg_frame_ms": 16.70, "skipped_per_10s": 0.45, "startup_ms": 562}' >"$TMP/old.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/old.json"
+    [ "$status" -eq 7 ]
+    [[ "$output" == "not comparable: the baseline says no platform"* ]]
+}
+
+@test "gate --rerun makes a report's numbers again from the logs it saved" {
+    mkdir "$TMP/report"
+    cat >"$TMP/report/run1-stats.txt" <<'EOF'
+bursts (drew ... idle): 40, 2600 frames, 44.2 s
+  average frame    17.00 ms (58.8 fps)
+  worst frame      34.10 ms
+  vsyncs skipped   6 in all, in 4 of 40 bursts
+  per 10 s         1.30 over 44.2 s of motion
+EOF
+    echo '[1794287600.540] start: wayland 41, gl 95, renderer 130, assets 310, apps 360, first frame 440 ms' >"$TMP/report/run1.log"
+    # Its summary from before M4 said no platform.
+    echo '{"runs": 1, "avg_frame_ms": 17.0}' >"$TMP/report/summary.json"
+    summary wayland 16.95 1.00 450 >"$TMP/base.json"
+    run sh "$BENCH" gate --rerun "$TMP/report" "$TMP/base.json"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"rerun: 1 of the run pattern, platform wayland: run1.json and summary.json written"* ]]
+    [[ "$output" == *"| start-up (ms) | 440.00 | 600.00 | pass |"* ]]
+    grep -q '"platform": "wayland"' "$TMP/report/summary.json"
+    grep -q '"startup_ms": 440.0' "$TMP/report/run1.json"
+    # No saved logs: nothing to make, and no gate.
+    mkdir "$TMP/empty"
+    run sh "$BENCH" gate --rerun "$TMP/empty" "$TMP/base.json"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"no saved logs"* ]]
+    run sh "$BENCH" gate "$TMP/none"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no report folder"* ]]
+}
+
+@test "gate takes the baseline of the summary's pattern" {
+    out="$BATS_TEST_DIRNAME/../out/bench"
+    [ ! -f "$out/baseline-front.json" ] || skip "this checkout has a front baseline"
+    [ ! -f "$out/baseline-apps.json" ] || skip "this checkout has an apps baseline"
+    mkdir "$TMP/report"
+    echo '{"pattern": "front", "platform": "wayland"}' >"$TMP/report/summary.json"
+    run sh "$BENCH" gate "$TMP/report"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no baseline: "*"/tools/out/bench/baseline-front.json" ]]
+    echo '{"pattern": "apps", "platform": "wayland"}' >"$TMP/report/summary.json"
+    run sh "$BENCH" gate "$TMP/report"
+    [[ "$output" == *"/tools/out/bench/baseline-apps.json" ]]
+    # A front summary against a run baseline is no gate.
+    summary wayland 16.95 1.00 450 >"$TMP/base.json"
+    echo '{"pattern": "front", "platform": "wayland"}' >"$TMP/report/summary.json"
+    run sh "$BENCH" gate "$TMP/report" "$TMP/base.json"
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"the front pattern and the baseline of the run one"* ]]
+}
+
 @test "front refuses odd options before it reaches the TV" {
     run sh "$BENCH" front --runs 0
     [ "$status" -eq 1 ]
