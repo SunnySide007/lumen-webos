@@ -2,6 +2,21 @@
 //! shell hidden after boot's first app is up, and again if it is closed,
 //! unless it said it was leaving on purpose.
 //!
+//! Boot's first app is the TV's last input (b9.md, "Boot"), and on the B9
+//! it is often in front before lumend's bus is up, about 37 s into a boot:
+//! its `foreground` event came before the subscription. So when the bus
+//! comes up, `boot_start` asks SAM what runs and what is in front. An app in
+//! front other than LG's Home starts the shell at once; a shell that runs
+//! already is left alone; anything else waits, as before, for the first
+//! app's `foreground`, and `BOOT_WAIT` at most (157 s into a boot before).
+//!
+//! What the wait protected stays: the shell starts only behind an app that
+//! is up, never over nothing or LG's Home in the middle of a boot; a running
+//! shell is never launched again, since a second launch is a relaunch,
+//! which shows a hidden shell; a tool's hold is checked when the start is
+//! due (daemon.rs); and the start is hidden, so the app or input in front,
+//! a person's or boot's, keeps the screen.
+//!
 //! "Hidden" is the launch parameter lane L's shell reads (bus.rs): it starts
 //! and draws nothing until a Home press. A shell without that change would
 //! come to the front over the owner's film, so this part waits for `lumend
@@ -37,6 +52,17 @@ pub fn hold_left(text: &str, now_unix: u64) -> Option<Duration> {
     (!left.is_zero() && left <= MAX_HOLD).then_some(left)
 }
 
+/// What SAM said when lumend's bus came up, for the boot start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Boot {
+    /// This app, not LG's Home, is in front already: start now.
+    Now(String),
+    /// The shell runs already: no boot start.
+    Running,
+    /// Wait for the first app's `foreground`, for this reason.
+    Wait(String),
+}
+
 /// What an event asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
@@ -64,6 +90,62 @@ pub struct Keeper {
 }
 
 impl Keeper {
+    /// When the boot start is due, asked of SAM once lumend's bus is up,
+    /// and a line for the log: now when an app is in front already, never
+    /// when the shell runs, else `BOOT_WAIT` after lumend's start (`now` if
+    /// that is past), unless the first app's `foreground` comes sooner.
+    /// The start itself is the caller's timer, which checks a tool's hold.
+    pub fn boot_start(
+        &mut self,
+        bus: &dyn Bus,
+        lumend_started: Instant,
+        now: Instant,
+    ) -> (Option<Instant>, String) {
+        match self.at_bus_up(bus) {
+            Boot::Now(app) => (
+                Some(now),
+                format!("shell: {app} is in front already; starting the shell hidden behind it"),
+            ),
+            Boot::Running => (None, "shell: runs already; no start after boot".to_owned()),
+            Boot::Wait(why) => {
+                let when = (lumend_started + BOOT_WAIT).max(now);
+                (
+                    Some(when),
+                    format!(
+                        "shell: {why}; starting it when an app comes in front, or in {} s",
+                        when.saturating_duration_since(now).as_secs()
+                    ),
+                )
+            }
+        }
+    }
+
+    /// The running list first, so a shell that runs is never launched
+    /// again; then the app in front, which counts as the event does: any
+    /// app but LG's Home. A question SAM does not answer waits, as before.
+    fn at_bus_up(&mut self, bus: &dyn Bus) -> Boot {
+        match bus::running(bus) {
+            Ok(list) if list.iter().any(|r| r.id == APP_ID) => return self.seen_running(),
+            Ok(_) => {}
+            Err(e) => return Boot::Wait(format!("SAM's running list: {e}")),
+        }
+        match bus::foreground(bus) {
+            Ok(Some(app)) if app == APP_ID => self.seen_running(),
+            Ok(Some(app)) if app != LG_HOME => Boot::Now(crate::log::clean(&app)),
+            Ok(Some(app)) => Boot::Wait(format!("{} is in front", crate::log::clean(&app))),
+            Ok(None) => Boot::Wait("nothing is in front".to_owned()),
+            Err(e) => Boot::Wait(format!("the app in front: {e}")),
+        }
+    }
+
+    /// SAM says the shell runs: as if its events had said so.
+    fn seen_running(&mut self) -> Boot {
+        self.started = true;
+        self.running = true;
+        self.awaited = false;
+        Boot::Running
+    }
+
     pub fn on_event(&mut self, e: &LifeEvent, now: Instant) -> Ask {
         if e.app != APP_ID {
             let first_app = e.event == "foreground" && e.app != LG_HOME;
@@ -270,6 +352,150 @@ mod tests {
         assert!(k.running());
         k.on_event(&ev(APP_ID, "close"), now);
         assert!(!k.running());
+    }
+
+    const HDMI: &str = "com.webos.app.hdmi3";
+
+    /// SAM's running list and app in front, as the fake bus answers them.
+    fn sam(running: &[&str], front: serde_json::Value) -> FakeBus {
+        let bus = FakeBus::default();
+        let list: Vec<_> = running
+            .iter()
+            .map(|id| json!({"id": id, "processid": "900"}))
+            .collect();
+        bus.reply(
+            bus::RUNNING,
+            Ok(json!({"returnValue": true, "running": list})),
+        );
+        bus.reply(bus::FOREGROUND, Ok(front));
+        bus
+    }
+
+    #[test]
+    fn an_input_in_front_before_lumend_starts_the_shell_at_once() {
+        // The B9's boot: HDMI 3 came in front before lumend, 37 s in.
+        let mut k = Keeper::default();
+        let bus = sam(&[HDMI], json!({"returnValue": true, "appId": HDMI}));
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(37);
+        let (when, line) = k.boot_start(&bus, t0, now);
+        assert_eq!(when, Some(now));
+        assert_eq!(
+            line,
+            "shell: com.webos.app.hdmi3 is in front already; starting the shell hidden behind it"
+        );
+        assert_eq!(bus.uris(), [bus::RUNNING, bus::FOREGROUND]);
+        // The start is the daemon's timer's, which checks a tool's hold
+        // first: nothing launched here, and the boot start not yet made.
+        assert!(bus.calls_to(bus::LAUNCH).is_empty());
+        assert!(!k.started);
+        assert!(!k.running());
+    }
+
+    #[test]
+    fn a_shell_that_runs_already_is_not_launched_again() {
+        // lumend started again while the shell ran hidden: a launch would
+        // be a relaunch, which shows it over the app in front.
+        let mut k = Keeper::default();
+        let bus = sam(&[HDMI, APP_ID], json!({"returnValue": true, "appId": HDMI}));
+        let t0 = Instant::now();
+        let (when, line) = k.boot_start(&bus, t0, t0);
+        assert_eq!(when, None);
+        assert_eq!(line, "shell: runs already; no start after boot");
+        assert_eq!(bus.uris(), [bus::RUNNING], "the app in front is not asked");
+        assert!(k.started && k.running());
+        assert_eq!(k.on_event(&ev("netflix", "foreground"), t0), Ask::Nothing);
+        let mut home = ev(APP_ID, "launch");
+        home.home_key = true;
+        assert_eq!(k.on_event(&home, t0), Ask::Relaunched { home_key: true });
+        // Closed later, it is started again as any shell is.
+        assert_eq!(
+            k.on_event(&ev(APP_ID, "close"), t0),
+            Ask::RestartAt(t0 + RESTART_DELAY)
+        );
+    }
+
+    #[test]
+    fn lumen_in_front_counts_as_running() {
+        let mut k = Keeper::default();
+        let bus = sam(&[], json!({"returnValue": true, "appId": APP_ID}));
+        let t0 = Instant::now();
+        assert_eq!(k.boot_start(&bus, t0, t0).0, None);
+        assert!(k.started && k.running());
+    }
+
+    #[test]
+    fn lg_home_or_nothing_in_front_waits_for_the_first_app() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(37);
+        for (front, why) in [
+            (
+                json!({"returnValue": true, "appId": LG_HOME}),
+                "com.webos.app.home is in front",
+            ),
+            (
+                json!({"returnValue": true, "appId": ""}),
+                "nothing is in front",
+            ),
+            (json!({"returnValue": true}), "nothing is in front"),
+        ] {
+            let mut k = Keeper::default();
+            let bus = sam(&[LG_HOME], front);
+            let (when, line) = k.boot_start(&bus, t0, now);
+            assert_eq!(when, Some(t0 + BOOT_WAIT), "{why}");
+            assert_eq!(
+                line,
+                format!("shell: {why}; starting it when an app comes in front, or in 83 s")
+            );
+            assert!(!k.started);
+            // Then the first app's event starts it, as before.
+            assert_eq!(k.on_event(&ev(HDMI, "foreground"), now), Ask::BootLaunch);
+        }
+    }
+
+    #[test]
+    fn a_wait_already_past_is_due_now() {
+        let mut k = Keeper::default();
+        let bus = sam(&[], json!({"returnValue": true}));
+        let t0 = Instant::now();
+        let now = t0 + BOOT_WAIT + Duration::from_secs(5);
+        let (when, line) = k.boot_start(&bus, t0, now);
+        assert_eq!(when, Some(now));
+        assert!(line.ends_with("or in 0 s"), "{line}");
+    }
+
+    #[test]
+    fn when_sam_does_not_say_it_waits_as_before() {
+        let t0 = Instant::now();
+        // No answer to the running list: the app in front is not asked,
+        // since a shell that runs must never be launched again.
+        let mut k = Keeper::default();
+        let bus = FakeBus::default();
+        bus.reply(
+            bus::FOREGROUND,
+            Ok(json!({"returnValue": true, "appId": HDMI})),
+        );
+        let (when, line) = k.boot_start(&bus, t0, t0);
+        assert_eq!(when, Some(t0 + BOOT_WAIT));
+        assert!(line.starts_with("shell: SAM's running list: "), "{line}");
+        assert_eq!(bus.uris(), [bus::RUNNING]);
+        // LG's refusal of either question.
+        let refused =
+            json!({"returnValue": false, "errorCode": -1027, "errorText": "Invalid permissions"});
+        let bus = FakeBus::default();
+        bus.reply(bus::RUNNING, Ok(refused.clone()));
+        let (when, line) = Keeper::default().boot_start(&bus, t0, t0);
+        assert_eq!(when, Some(t0 + BOOT_WAIT));
+        assert!(line.contains("Invalid permissions -1027"), "{line}");
+        let bus = sam(&[HDMI], refused);
+        let mut k = Keeper::default();
+        let (when, line) = k.boot_start(&bus, t0, t0);
+        assert_eq!(when, Some(t0 + BOOT_WAIT));
+        assert!(
+            line.starts_with("shell: the app in front: Invalid permissions"),
+            "{line}"
+        );
+        assert!(!k.started);
     }
 
     #[test]

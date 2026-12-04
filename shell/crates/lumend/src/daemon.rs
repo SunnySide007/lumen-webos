@@ -481,11 +481,17 @@ impl Daemon {
                 self.start_icons(None);
             }
         }
-        if self.on(Part::Shell) {
-            self.at(
-                (self.started + crate::keeper::BOOT_WAIT).max(now),
-                Timer::ShellBoot,
-            );
+        // Boot's first app is often in front before the bus is up, its
+        // `foreground` gone before the subscription: SAM says what runs and
+        // what is in front now, instead of a wait of BOOT_WAIT (keeper.rs).
+        if self.on(Part::Shell)
+            && let Some(bus) = self.bus.clone()
+        {
+            let (when, line) = self.keeper.boot_start(bus.as_ref(), self.started, now);
+            self.note("shell", line);
+            if let Some(when) = when {
+                self.at(when, Timer::ShellBoot);
+            }
         }
     }
 
