@@ -47,10 +47,11 @@ So the shell finds a copy from the path luna gives, with no table. Every
 folder name in the copy is either one of the fixed roots below, a validated
 app ID, or a validated part of a path.
 
-Next to it, while a copy is going, are `lg-icons.lock` (the lock: a link to
-the copier's PID), `lg-icons.new/` (the copy being made) and
-`lg-icons.old/` (the one it replaces, for a moment). A copy removes them
-when it ends, but one that finds another going leaves that one's lock alone.
+Next to it, while a copy is going, are `lg-icons.new/` (the copy being
+made) and `lg-icons.old/` (the one it replaces, for a moment). A copy
+removes them when it ends. The copy's lock is not here but in `lumend`'s
+own folder (step 2). An `lg-icons.lock` here is the old script's, which a
+build from before M5 still runs; `lumend` only reads it.
 
 ### What a copy does
 
@@ -68,11 +69,15 @@ same order:
    limits"). The walk to Lumen's folder is one name at a time with no link
    followed, and the folder is held open from then on: every write is
    relative to it.
-2. **Locks** with `lg-icons.lock`, a link to its PID, made atomically. A
-   lock is stale unless that PID is `lumend`'s: its command line names
-   `lumend/lumend` and, on the TV, it runs `lumend`'s binary. So the daemon
-   and a `lumend icons` never copy at once, and a PID that a power cut left
-   and another process holds after the reboot is taken over.
+2. **Locks** with an `flock` on `/var/lib/lumen/lumend/icons.lock`, a
+   plain file of root's in a folder only root can reach, as the daemon's
+   own lock is. So the daemon and a `lumend icons` never copy at once, the
+   kernel lets the lock go with its holder however that ended, and nothing
+   in Lumen's folder can hold or wedge it. A copy that finds it held
+   answers `busy`. So does one that finds the old script copying: its
+   `lg-icons.lock` links to the PID of a live process whose command line
+   names `lumen-icons.sh`. (The script does not see `lumend`'s lock, so
+   while a build from before M5 runs, the two can still overlap.)
 3. **Puts back** a copy that one cut off mid-swap left as `lg-icons.old`.
 4. **Asks luna** itself, as root, for `listLaunchPoints`. A reply over
    4 MB, or without `"returnValue":true`, fails the copy and leaves the one
@@ -142,20 +147,30 @@ Only with the `icons` part on in `lumend.conf` and the kill switch off.
    wakes the walk, so the copy comes back without anyone asking. The walk's
    copies are paced: at least 10 s apart; while they fail, the next waits
    60 s, then twice as long each time, up to 30 min; a copy made, or one
-   found, starts the count again. A walk while a copy is under way looks
-   again when it ends.
-3. **The shell's ask**, `icons` over `lumend`'s socket, once after its first
-   list (below). One copy in 30 s answers every ask: an ask within 30 s of
-   the last copy gets `icons recent`, an ask during a copy waits for it, and
-   more than four waiting are refused with `error too-fast`.
+   found, starts the count again. One that finds the lock held (`busy`) is
+   no failure: the walk looks again 10 s after it started. A walk while a
+   copy is under way looks again when it ends.
+3. **The shell's ask**, `icons` over `lumend`'s socket, after its first
+   list (below). An ask during a copy waits for it, and more than four
+   waiting are refused with `error too-fast`. An ask within 30 s of a copy
+   that worked gets `icons recent`, but only while Lumen's folder still
+   holds the copy; after a copy that failed, or one an install took away,
+   it starts a copy.
 4. **By hand**, `lumend icons` as root: a copy now, beside the daemon or
    without it. It waits up to 90 s for a copy under way, prints the answer,
    and exits 0 only for `changed` or `unchanged`. The bench runs it after
    each install (`tools/bench.sh`, `settle_install`).
 
-Every copy is one at a time (the lock); the answers are `changed <n> <m>`,
-`unchanged`, `busy`, `recent`, `failed <fault>` and `off`
-(`lumend-proto`).
+Every copy is one at a time (the lock), and no two start within 5 s of each
+other, whatever came of the first: an ask inside those 5 s hears the last
+answer again, so one that keeps finding the lock held starts nothing. The
+answers are `changed <n> <m>`, `unchanged`, `busy`, `recent`,
+`failed <fault>` and `off` (`lumend-proto`). A copy goes to `lumend`'s
+status file and log, a busy one to the log only.
+
+When a copy the shell did not ask for (the walk's, the bus's) changes
+Lumen's folder, `lumend` tells the shell unasked, `icons changed <n> <m>`,
+over the connection that said `hello`.
 
 ### How the shell asks, and lists again
 
@@ -164,20 +179,27 @@ Every copy is one at a time (the lock); the answers are `changed <n> <m>`,
 when first asked, checks through the kernel (`SO_PEERCRED`) that root is at
 the other end, says `hello`, and keeps the connection; a lost one is made
 again at the next ask. A thread of its own does it all, so the home loop
-never waits. Every ask is answered once within its deadline (60 s for
-`icons`): `lumend` absent, refusing, silent or speaking anything but the
-protocol is an answer too, an error.
+never waits. Every ask is answered once within its deadline (2 s for the
+connection and its `hello`, 60 s for `icons`): `lumend` absent, refusing,
+silent or speaking anything but the protocol is an answer too, an error.
+A connect that hangs (a `lumend` that stopped accepting) is left on its
+own thread, and asks fail at once until it ends.
 
-After its first list the launcher asks for `icons`, once. The answer goes
-to the log as `lumend icons: <answer>`, for example
+After its first list the launcher asks for `icons`. The answer goes to the
+log as `lumend icons: <answer>`, for example
 `lumend icons: changed, 81 copied, 0 refused` or
-`lumend icons: not asked: no lumend`. If the jail may now read icons the
+`lumend icons: no answer: no lumend`. If the jail may now read icons the
 list lacked (`changed`, `recent`, or `unchanged` when the list found no
 copy), the launcher lists again on a thread of its own and logs
-`listed again: …`. The tiles then take the new list's icons by ID
-(`Home::set_icons`): nothing moves, no tile comes or goes, and the log says
-`icons: <n> tiles took the new list's icons`. Without `lumend`, or with
-the `icons` or `link` part off, the shell works as before: the tiles keep
+`listed again: …`. If the answer said nothing of the copy (no `lumend`, a
+refusal, no answer in time, `busy`), it asks again 10 s later, then 30 s,
+then 90 s, and stops. `lumend`'s word of a copy made unasked
+(`lumend icons: changed, …, unasked`) makes a new list too; the launcher
+hears it at the home loop's next pass (a key, the clock's minute). The
+tiles then take the new list's icons by ID (`Home::set_icons`): nothing
+moves, no tile comes or goes, a tile the new list lacks keeps its launch
+parameters, and the log says `icons: <n> tiles took the new list's icons`.
+Without `lumend`, or with the `icons` or `link` part off, the tiles keep
 what the first list found.
 
 ### How the shell finds the copies
@@ -209,8 +231,9 @@ except through that confinement and loader.
   removal wakes makes it again, so turn the part off first.
 * Uninstall Lumen: the app folder goes, copy with it.
 * Nothing else on the TV changes: a copy writes only inside Lumen's folder,
-  makes no link but its lock, starts nothing that outlives it, and touches
-  no setting.
+  but for its lock in lumend's own folder, makes no link, starts nothing
+  that outlives it, and touches no setting. `lg-icons.lock` above is the
+  old script's, left by a build from before lumend copied.
 
 ## Files
 
@@ -273,8 +296,8 @@ run on a TV.
   checks would not see, since every folder it then finds is real, root's
   and at the right path). The copy would put its `lg-icons*` entries there,
   and remove or replace any `lg-icons*` entries that folder already had:
-  PNG copies of at most 1 MB, 8 MB in all, a status line and a lock link;
-  nothing executable, and nothing outside `/media/developer`.
+  PNG copies of at most 1 MB, 8 MB in all, and a status line; nothing
+  executable, and nothing outside `/media/developer`.
 * The three shared folders are every developer-mode app's. Installing
   another IPK packaged without `fix_modes.py` (`ares-package` writes 0777
   folders) can make them 0777 again. The copy then refuses, naming the
@@ -285,5 +308,12 @@ run on a TV.
   roots; that PNG is then copied for it. These are app resources, not
   secrets.
 * An app installed while the shell runs, with no install of Lumen, shows
-  its letter until the shell next starts: the shell asks for a copy once.
+  its letter until the shell next starts: `lumend`'s walk watches Lumen's
+  folder, not the other apps', the bus starts a copy only when it comes up,
+  and the shell asks again only after an answer that said nothing of the
+  copy (10, 30 and 90 s later).
+* While the last good build is from before lumend copied, its
+  `lumen-icons.sh` does not see `lumend`'s lock: `lumend` answers `busy`
+  while a live script copies, but the script does not wait for `lumend`.
+  The two can then overlap in `lg-icons.new` (step 2 above).
 * A new list still on its way when the shell exits is not joined.
