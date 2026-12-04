@@ -19,6 +19,9 @@
 # The owner's own Top Shelf art (shell/assets/README.md), packed if present
 /shell/assets/art-owner/
 
+# Lanes' git worktrees (docs/build.md)
+/.claude/worktrees/
+
 # Python bytecode from the tool tests
 __pycache__/
 

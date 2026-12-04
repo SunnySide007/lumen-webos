@@ -79,8 +79,10 @@ without a TV:
 pwsh tools/sim.ps1
 ```
 
-[docs/setup.md](docs/setup.md) covers SSH access to the TV, installing, and the
-read-only device survey.
+[docs/setup.md](docs/setup.md) covers SSH access to the TV, installing, the
+read-only device survey, and moving to another PC.
+[docs/build.md](docs/build.md) is how the work is run: a builder session, its
+lanes, and the rules for merging and for the TV.
 
 ## Credits
 
