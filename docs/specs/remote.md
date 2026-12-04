@@ -530,7 +530,10 @@ went to the builder session the same day. There is no boot hook.
   `lumen-ctl`, `lumen-remote`, the page and the TV's certificate and key,
   each checked by SHA-256 through the stage, and writes `web.conf`.
   * **`web start`** runs `profiles/remote/web-start.sh`, a door (decision
-    14): it checks the kill switch in sh, then runs `lumen-remote start`
+    14): it checks the kill switch in sh, and what root is about to run
+    (the binary, its folder and `/var/lib/lumen`: root's, writable by no
+    one else, none a link, the binary a plain file, as lumend's and
+    Guard's doors check theirs), then runs `lumen-remote start`
     (`src/manage`, M9; busybox sh until then). That checks the kill switch
     again, that every file `web install` copies is there, that the remote
     folder and each above it are real folders, root's, that no one else
@@ -550,9 +553,9 @@ went to the builder session the same day. There is no boot hook.
   * **`web stop`** runs `profiles/remote/web-stop.sh`, which asks
     `lumen-remote stop` first, then SIGKILL at 20 s (busybox's `timeout -s
     KILL -t 20` on the B9, `timeout -s KILL 20` elsewhere; with no
-    `timeout` it isn't asked), then does the same itself in sh, so it works
-    with a broken, hung or missing binary, by hand from Homebrew Channel's
-    failsafe telnet too. Both stop every server (SIGTERM, SIGKILL after
+    `timeout`, or a binary that fails the door's check, it isn't asked),
+    then does the same itself in sh, so it works with a broken, hung or
+    missing binary, by hand from Homebrew Channel's failsafe telnet too. Both stop every server (SIGTERM, SIGKILL after
     5 s) and take out every REJECT on 8443, leaving any other rule on the
     port; a list of the rules it can't read is a failure, not an
     all-clear. `remove` does both before it deletes the folder, paired
@@ -579,10 +582,10 @@ went to the builder session the same day. There is no boot hook.
     `/proc`, the folder checks, and SIGCHLD put back when a parent ignored
     it.
   * **lumen-ctl:** the store, roles and links.
-  * **bats:** `remote-web.bats` (the door, and `web-stop.sh` with a
-    working, a missing, a failing and a hung binary, under both
-    `timeout` forms and none, and with a rule list it can't read) and
-    `remote-ca.bats`.
+  * **bats:** `remote-web.bats` (the door, its check of what root runs,
+    and `web-stop.sh` with a working, a missing, a failing, a hung and a
+    not-root's-alone binary, under both `timeout` forms and none, and with
+    a rule list it can't read, as `web status` too) and `remote-ca.bats`.
   * **`npm run e2e:phone`** (Playwright, 5 tests) runs `lumen-remote` and
     the fake `lumen-ctl` in the build container (`e2e/phone-tv.sh`), with
     the PC's side as a second `lumen-ctl --link ssh` over `docker exec`. It
