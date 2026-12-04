@@ -16,7 +16,10 @@
 #                                      up to MIN minutes (default 720)
 #   tools/bench.sh last-good [COMMIT]  make tools/out/bench/last-good/ from
 #                                      the build installed on the TV now
-#   tools/bench.sh run [options]       measure a build
+#   tools/bench.sh run [options]       measure a build, then the gate against
+#                                      tools/out/bench/baseline.json; exit 7
+#                                      when the runs are of more than one
+#                                      platform (no summary.json, no gate)
 #       --ipk FILE      install this build first (default: what is installed)
 #       --params JSON   launch parameters, such as '{"look":"plain"}'
 #       --runs N        how many runs (default 3)
@@ -29,20 +32,27 @@
 #   tools/bench.sh front [options]     coming back in front: another app in
 #                                      front, a robot Home press, and the
 #                                      shell's frames from its relaunch until
-#                                      2 s after the fade to the hero
+#                                      2 s after the fade to the hero; then
+#                                      the gate against
+#                                      tools/out/bench/baseline-front.json
 #       --ipk FILE      install this build first (default: what is installed)
 #       --params JSON   launch parameters (default {"platform":"wayland"})
 #       --runs N        how many Home presses (default 3)
 #       --from ID       the app in front before each press (default netflix)
 #       --name NAME     the report folder's suffix
 #       --force         as for run
-#   tools/bench.sh apps [--apps "ID ..."] [--force]
-#                                      app launch times and target 5: each app
-#                                      (default netflix, youtube.leanback.v4,
-#                                      com.beb.plxnative) launched cold, then a
-#                                      robot Home press back to Lumen, then
-#                                      warm and Home again; apps not running
-#                                      before are closed after
+#   tools/bench.sh apps [options]      app launch times and target 5: the
+#                                      shell launched afresh, then each app
+#                                      launched cold, a robot Home press back
+#                                      to Lumen, then warm and Home again;
+#                                      apps not running before are closed
+#                                      after; then the gate against
+#                                      tools/out/bench/baseline-apps.json
+#       --apps "ID ..." the apps (default netflix youtube.leanback.v4
+#                       com.beb.plxnative)
+#       --params JSON   the shell's launch parameters (default none: the
+#                       IPK's platform file decides)
+#       --force         as for run
 #   tools/bench.sh lean-survey [--force]
 #                                      the lean track's read-only survey:
 #                                      memory, upstart jobs and their memory,
@@ -54,8 +64,22 @@
 #                                      last 24 h, noted for lean-undo
 #   tools/bench.sh lean-undo [JOB]     start again what lean-try stopped
 #   tools/bench.sh restore             put back the last good build
-#   tools/bench.sh gate DIR [BASE]     the speed gate: DIR/summary.json against
-#                                      BASE (default tools/out/bench/baseline.json)
+#   tools/bench.sh gate [--rerun] DIR [BASE]
+#                                      the speed gate: DIR/summary.json against
+#                                      BASE, by default the baseline of its
+#                                      pattern in tools/out/bench/:
+#                                      baseline.json (run), baseline-front.json
+#                                      or baseline-apps.json; exit 0 pass, 1 a
+#                                      limit failed, 2 no report folder, no
+#                                      summary.json or no baseline (or one
+#                                      that does not read), 7 not comparable
+#                                      (another platform or pattern, or none
+#                                      said); --rerun first makes DIR's
+#                                      run<N>.json and summary.json again from
+#                                      its logs, only for a report the bench
+#                                      finished (exit 2 if not, or if DIR has
+#                                      no saved logs); the first rerun keeps
+#                                      the bench's own files as *.before-rerun
 #   tools/bench.sh with-lock CMD ...   run CMD holding the TV lock (for TV jobs
 #                                      outside bench.sh, such as a Guard trial)
 #
@@ -75,6 +99,11 @@
 # frame window from the log's own first and last key. A real remote press
 # stops it (exit 3); the last good build goes back and the shell is
 # relaunched plainly, so the screensaver is LG's again.
+#
+# run, front and apps end with the gate; its verdict (pass, FAIL, not
+# comparable) is in bench.log and gate.md, not the exit status. They exit
+# 7 when their runs are of more than one platform: gate.py combine makes
+# no summary.json, so there is no gate.
 #
 # Reports go to tools/out/bench/<UTC stamp>-<name>/: the logs, frame-stats
 # output, the robot's lines, the screenshots, run<N>.json, summary.json and
@@ -572,15 +601,8 @@ cmd_run() {
         i=$((i + 1))
     done
     set -- "$OUT"/run[0-9].json
-    "$PY" -I "$BENCH/gate.py" combine "$@" >"$OUT/summary.json"
-    if [ -f "$OUTROOT/baseline.json" ]; then
-        set +e
-        "$PY" -I "$BENCH/gate.py" check "$OUT/summary.json" "$OUTROOT/baseline.json" >"$OUT/gate.md"
-        gated=$?
-        set -e
-        say "gate: $([ "$gated" = 0 ] && echo pass || echo FAIL)"
-        cat "$OUT/gate.md"
-    fi
+    summarize "$OUT" "$PY" -I "$BENCH/gate.py" combine "$@"
+    gate_report "$OUT" "$OUTROOT/baseline.json"
 }
 
 # One robot Home press with $1 in front: target 5 into $OUT/apps.tsv.
@@ -601,6 +623,8 @@ home_from() {
     press=$(sed -n 's/.*"first":\([0-9.]*\).*/\1/p' "$OUT/home-$app-$mode.jsonl" | head -n 1)
     [ -n "$press" ] || {
         say "$app $mode: the Home press failed: $(tail -n 1 "$OUT/home-$app-$mode.jsonl")"
+        # Counted in the summary, so the gate's "every press measured" fails.
+        echo '{"error": "the Home press failed", "line": null}' >"$OUT/home-$app-$mode.json"
         return 0
     }
     sleep 3
@@ -746,29 +770,35 @@ cmd_front() {
         front_trip "$i"
         i=$((i + 1))
     done
-    set -- "$OUT"/front[0-9].json
-    "$PY" -I "$BENCH/front.py" combine "$@" >"$OUT/summary.json"
     echo "running at the end $(running_apps)" >>"$OUT/run.txt"
     # Put back: the other app closed if it was not running before.
     case " $before " in
         *" $FROM "*) ;;
         *) tv close "$FROM" </dev/null >/dev/null || true ;;
     esac
-    grep -E '^  "(complete|runs|target5_ms|fade_frames|fade_ms|fade_avg_ms|fade_worst_ms|fade_skipped|skipped|slow_frames|worst_submit_ms|hero_decode_ms|hero_upload_ms)"' "$OUT/summary.json"
+    # The trips' logs start at the press; the platform is the start's.
+    set -- "$OUT"/front[0-9].json
+    summarize "$OUT" "$PY" -I "$BENCH/front.py" combine --start "$OUT/start.log" "$@"
+    grep -E '^  "(complete|platform|runs|target5_ms|fade_frames|fade_ms|fade_avg_ms|fade_worst_ms|fade_skipped|skipped|slow_frames|worst_submit_ms|hero_decode_ms|hero_upload_ms)"' "$OUT/summary.json"
+    gate_report "$OUT" "$OUTROOT/baseline-front.json"
 }
 
 cmd_apps() {
-    FORCE=0 APPS="netflix youtube.leanback.v4 com.beb.plxnative"
+    FORCE=0 APPS="netflix youtube.leanback.v4 com.beb.plxnative" PARAMS='{}'
     while [ $# -gt 0 ]; do
         case $1 in
             --apps) APPS=$2; shift 2 ;;
+            --params) PARAMS=$2; shift 2 ;;
             --force) FORCE=1; shift ;;
             *) die "unknown option for apps: $1" ;;
         esac
     done
+    [ -n "$APPS" ] || die "--apps: at least one app"
     for app in $APPS; do
         case $app in *[!A-Za-z0-9._-]* | "$APP") die "--apps: plain app ids other than Lumen's" ;; esac
     done
+    launch=$("$PY" -I "$BENCH/gate.py" params "$PARAMS" '{"saver":"hold","exitAfter":600}') ||
+        die "--params must be one JSON object"
     [ -f "$ROOT/dist/ctl/lumen-ctl" ] || die "no dist/ctl/lumen-ctl: tools/dev.sh make ctl"
     if [ "$FORCE" = 0 ]; then
         why=$(window_closed)
@@ -777,6 +807,8 @@ cmd_apps() {
             exit 5
         }
     fi
+    # An HDMI input the run takes the screen from gets it back at the end.
+    BACK_TO=$(hdmi_in_front)
     OUT=$OUTROOT/$(date -u +%Y%m%dT%H%M%SZ)-apps
     KEEP=1
     mkdir -p "$OUT"
@@ -787,11 +819,27 @@ cmd_apps() {
         echo "apps $APPS"
         echo "commit $(git -C "$ROOT" rev-parse --short HEAD)"
         echo "binary $(tv_binary_sha)"
+        echo "launch $launch"
+        [ -z "$BACK_TO" ] || echo "back to $BACK_TO"
         tv check </dev/null | grep -E '"(modelName|firmwareVersion)"' | tr -d ' ,'
     } >"$OUT/run.txt"
     say "report in ${OUT#"$ROOT"/}"
     tv push "$ROOT/dist/ctl/lumen-ctl" "$CTL" >/dev/null
     tv run "chmod 0700 $CTL" </dev/null
+    # The shell launched afresh, as `front` does: its start line names the
+    # platform every Home press below comes back to, which the gate needs.
+    tv close "$APP" </dev/null >/dev/null || true
+    sleep 2
+    l0=$(tv run 'date +%s' </dev/null | tr -d '\r')
+    tv launch "$APP" "$launch" </dev/null >"$OUT/launch.txt"
+    if ! first_frame_after "$l0"; then
+        say "AUTOMATIC UNDO: no first frame within ${FIRST_FRAME_S} s of the launch"
+        tv_step logsince "SINCE=$l0" >"$OUT/start.log" 2>/dev/null || true
+        exit 4
+    fi
+    icons_settled "$l0" || say "no icon copy seen ${ICON_COPY_S} s after the start"
+    tv_step logsince "SINCE=$l0" >"$OUT/start.log"
+    grep -E '\] (start: |platform: |[0-9]+ tiles, )' "$OUT/start.log" | sed 's/^[^]]*\] /start /' >>"$OUT/run.txt"
     tv_step running >"$OUT/running-before.txt"
     printf 'app\tmode\twhat\tms\tnote\n' >"$OUT/apps.tsv"
     for app in $APPS; do
@@ -818,6 +866,11 @@ cmd_apps() {
             tv close "$app" </dev/null >/dev/null || true
     done
     cat "$OUT/apps.tsv"
+    # Every press made a home-*.json, a failed one too (home_from).
+    set -- "$OUT"/home-*.json
+    summarize "$OUT" "$PY" -I "$BENCH/gate.py" combine --pattern apps --start "$OUT/start.log" "$@"
+    grep -E '^  "(platform|runs|target5_ms|shell_ms)"' "$OUT/summary.json"
+    gate_report "$OUT" "$OUTROOT/baseline-apps.json"
 }
 
 # The lean track (docs/device/bench.md): a job may be stopped only if
@@ -921,9 +974,76 @@ cmd_lean_undo() {
     fi
 }
 
+# The baseline file a summary is gated against, by its pattern (gate.py:
+# none for run, or front, or apps).
+baseline_name() {
+    case $(sed -n 's/.*"pattern": *"\([a-z]*\)".*/\1/p' "$1" | head -n 1) in
+        front) echo baseline-front.json ;;
+        apps) echo baseline-apps.json ;;
+        *) echo baseline.json ;;
+    esac
+}
+
+# $1/summary.json from the command after it, through summary.json.new: a
+# combine that refuses (exit 7, runs of more than one platform) leaves no
+# empty summary.json and no summary.json.new, and the bench stops with its
+# status. A summary.json already there (none in a fresh report) is left as
+# it was.
+summarize() {
+    into=$1
+    shift
+    "$@" >"$into/summary.json.new" || {
+        r=$?
+        rm -f "$into/summary.json.new"
+        say "no summary.json: the runs make none (exit $r), so no gate"
+        exit "$r"
+    }
+    mv "$into/summary.json.new" "$into/summary.json"
+}
+
+# The gate at the end of run, front and apps: $1/summary.json against $2,
+# the table (or why the two do not compare, or do not read) into
+# $1/gate.md. With no baseline yet it says so; the report's summary.json
+# is the first one.
+gate_report() {
+    if [ ! -f "$2" ]; then
+        say "gate: no baseline yet (${2#"$ROOT"/})"
+        return 0
+    fi
+    set +e
+    "$PY" -I "$BENCH/gate.py" check "$1/summary.json" "$2" >"$1/gate.md" 2>&1
+    gated=$?
+    set -e
+    case $gated in
+        0) say "gate: pass" ;;
+        1) say "gate: FAIL" ;;
+        7) say "gate: not comparable" ;;
+        *) say "gate: not run: the summary or the baseline does not read (exit $gated)" ;;
+    esac
+    cat "$1/gate.md"
+}
+
+# The gate's own errors exit 2, as gate.py's do: 1 is a limit that failed.
+gate_die() {
+    echo "bench.sh: $*" >&2
+    exit 2
+}
+
 cmd_gate() {
-    [ -f "${1:-}/summary.json" ] || die "no summary.json in ${1:-?}"
-    "$PY" -I "$BENCH/gate.py" check "$1/summary.json" "${2:-$OUTROOT/baseline.json}"
+    rerun=0
+    if [ "${1:-}" = --rerun ]; then
+        rerun=1
+        shift
+    fi
+    dir=${1:-}
+    [ -d "$dir" ] || gate_die "gate [--rerun] DIR [BASE]: no report folder ${dir:-given}"
+    if [ "$rerun" = 1 ]; then
+        "$PY" -I "$BENCH/gate.py" rerun "$dir" || exit $?
+    fi
+    [ -f "$dir/summary.json" ] || gate_die "no summary.json in $dir"
+    base=${2:-$OUTROOT/$(baseline_name "$dir/summary.json")}
+    [ -f "$base" ] || gate_die "no baseline: $base"
+    "$PY" -I "$BENCH/gate.py" check "$dir/summary.json" "$base"
 }
 
 # The TV lock: a directory holding the owner's pid, never removed on exit

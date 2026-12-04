@@ -1,6 +1,7 @@
 # Lumen build targets. Run them inside the build container:
 #
-#   tools/dev.sh make ipk      # cross-compile for the TV and package an .ipk
+#   tools/dev.sh make ipk      # cross-compile for the TV and package an .ipk,
+#                              # on the Wayland path (PLATFORM=sdl for SDL's)
 #   tools/dev.sh make check    # formatting, lints and tests
 #   tools/dev.sh make capture-tools   # tcpdump for the TV (dist/capture/)
 #   tools/dev.sh make kern-table      # Inter's kerning table (shell/assets/fonts/)
@@ -23,13 +24,25 @@ WEB     := shell/target/$(TARGET)/release/lumen-remote
 LUMEND  := shell/target/$(TARGET)/release/lumend
 STANDIN := shell/target/$(TARGET)/release/lumen-standin
 STAGE   := dist/stage/$(APP_ID)
-# The platform layer's trial (lane L, docs/specs/depth.md item 17):
-# PLATFORM=wayland puts a `platform` file beside the executable, so every
-# launch, a Home press too, runs the Wayland path; LIFECYCLE=2 marks the app
-# for the app manager's lifecycle version 2 (an envelope for the launch
-# argument, and residence), which only the Wayland path registers for. The
-# defaults are the IPK the B9 runs today: SDL, version 1.
-PLATFORM  ?=
+# The platform layer (lane L, docs/specs/depth.md item 17; M4): every IPK
+# carries a `platform` file beside the executable, one word, which the
+# shell's choose_platform() reads when no launch parameter names a path.
+# PLATFORM=wayland, the default, makes every launch run the Wayland path: a
+# Home press, a tool's launch, the bench's and lumend's alike. The shell
+# falls back to SDL, and says so in its log, when the compositor or a
+# library is missing. PLATFORM=sdl is the explicit choice of the SDL path;
+# its file says sdl. A launch parameter ({"platform":"sdl"}) still wins over
+# the file for that launch.
+#
+# LIFECYCLE=2 marks the app for the app manager's lifecycle version 2 (an
+# envelope for the launch argument, and residence). Only the Wayland path
+# registers for it (registerApp); LG's SDL registers version 1. So it needs
+# PLATFORM=wayland, and it assumes the Wayland path starts: a launch that
+# falls back to SDL, or one with {"platform":"sdl"}, registers version 1
+# against an appinfo of version 2. LIFECYCLE=1, the default, is what both
+# paths register for (the Wayland path with registerNativeApp), and what
+# lumend's hidden start has run on since 2026-11-10.
+PLATFORM  ?= wayland
 LIFECYCLE ?= 1
 
 .PHONY: all build-tv check-trial ipk capture-tools kern-table guard ctl web lumend licenses test lint check clean
@@ -84,9 +97,11 @@ lumend:
 	install -m 0644 profiles/lumend/lumend dist/lumend/door
 	@ls -l dist/lumend/
 
-# The trial's switches, refused before the build when they make no sense.
+# The platform's switches, refused before the build when they make no
+# sense. An empty PLATFORM is refused too: an IPK without the file would
+# run SDL by the shell's own default, a choice nobody made.
 check-trial:
-	@case "$(PLATFORM)" in ""|sdl|wayland) ;; *) echo "PLATFORM must be sdl or wayland, not $(PLATFORM)" >&2; exit 1 ;; esac
+	@case "$(PLATFORM)" in sdl|wayland) ;; *) echo "PLATFORM must be sdl or wayland, not '$(PLATFORM)'" >&2; exit 1 ;; esac
 	@case "$(LIFECYCLE)" in 1) ;; 2) [ "$(PLATFORM)" = wayland ] || { echo "LIFECYCLE=2 needs PLATFORM=wayland: LG's SDL registers for version 1" >&2; exit 1; } ;; *) echo "LIFECYCLE must be 1 or 2, not $(LIFECYCLE)" >&2; exit 1 ;; esac
 
 # ares-package (LG's packager) writes the control fields the webosbrew
@@ -116,9 +131,7 @@ ipk: check-trial build-tv
 	    grep -q '"nativeLifeCycleInterfaceVersion": 2' $(STAGE)/appinfo.json; \
 	fi
 	python3 -I -m json.tool $(STAGE)/appinfo.json > /dev/null
-	if [ -n "$(PLATFORM)" ]; then \
-	    echo "$(PLATFORM)" > $(STAGE)/platform && chmod 0644 $(STAGE)/platform; \
-	fi
+	echo "$(PLATFORM)" > $(STAGE)/platform && chmod 0644 $(STAGE)/platform
 	ares-package --no-minify --outdir dist $(STAGE)
 	python3 -I tools/ipk/fix_modes.py dist/$(APP_ID)_$(VERSION)_arm.ipk \
 	    || { rm -f dist/$(APP_ID)_$(VERSION)_arm.ipk; exit 1; }

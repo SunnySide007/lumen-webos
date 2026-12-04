@@ -83,8 +83,10 @@ motion paced: <P> ms a frame, from <source>; SDL_webOSGetRefreshRate <rate>, dis
 warm: <G> glyphs, <U> uploads, <KB> KB in <ms> ms
 ```
 
-The platform layer's Wayland path (lane L, decision 15; chosen per run, SDL
-stays the default) writes the same lines, with three changes and two more:
+The platform layer's Wayland path (lane L, decision 15; every IPK's
+`platform` file chooses it since M4, and `{"platform":"sdl"}` still
+chooses SDL for a launch) writes the same lines, with three changes and two
+more:
 
 ```text
 start: wayland <N>, gl <N>, renderer <N>, assets <N>, apps <N>, first frame <N> ms
