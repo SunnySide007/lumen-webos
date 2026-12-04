@@ -65,6 +65,9 @@ struct FakeProc {
 
 struct Fake {
     kill_switch: bool,
+    /// The remote folder, or one above it, is a link, not root's, or
+    /// writable by others.
+    unsafe_dir: bool,
     files: BTreeMap<String, String>,
     procs: Vec<FakeProc>,
     rules: Vec<String>,
@@ -104,6 +107,7 @@ impl Fake {
         files.insert(NET_TCP[1].to_owned(), TCP_HEADER.to_owned());
         let mut fake = Self {
             kill_switch: false,
+            unsafe_dir: false,
             files,
             procs: Vec::new(),
             rules: Vec::new(),
@@ -198,6 +202,11 @@ impl Os for Fake {
 
     fn kill_switch(&mut self) -> bool {
         self.kill_switch
+    }
+
+    fn root_only(&mut self, folder: &str) -> bool {
+        assert_eq!(folder, DIR);
+        !self.unsafe_dir
     }
 
     fn is_file(&mut self, path: &str) -> bool {
@@ -470,6 +479,27 @@ fn start_refuses_without_each_file_web_install_copies() {
             &format!("no {DIR}/{f}: tools/remote.sh web install first"),
         );
     }
+}
+
+#[test]
+fn start_reads_and_runs_nothing_from_a_folder_others_may_change() {
+    let mut os = Fake::installed();
+    os.unsafe_dir = true;
+    // A web.conf it read would be refused for what it says instead.
+    os.files.insert(CONF.to_owned(), String::new());
+    refused(
+        &mut os,
+        "/var/lib/lumen/remote, or a folder above it, is a link, not root's, or others may write it; nothing done",
+    );
+
+    // Not installed is still said as such.
+    let mut os = Fake::installed();
+    os.unsafe_dir = true;
+    os.files.remove(BIN);
+    refused(
+        &mut os,
+        "no /var/lib/lumen/remote/lumen-remote: tools/remote.sh web install first",
+    );
 }
 
 #[test]

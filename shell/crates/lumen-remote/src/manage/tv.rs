@@ -9,6 +9,8 @@
 //!   environment of only `PATH`, and a deadline of 5 s; its output is read
 //!   on threads of its own and capped. lumend's `run.rs` is the pattern,
 //!   copied rather than shared.
+//! * The remote folder passes the same test, with no link at all, before
+//!   `start` reads web.conf or runs the server from it.
 //! * The server gets the same clean environment, stdin from /dev/null, and
 //!   a session of its own (`setsid`), so it outlives the SSH session that
 //!   ran `start`. Its stdout and stderr go to a new lumen-remote.out.
@@ -78,6 +80,11 @@ impl Os for Tv {
     fn kill_switch(&mut self) -> bool {
         // Even a link that leads nowhere counts.
         fs::symlink_metadata(KILL).is_ok()
+    }
+
+    fn root_only(&mut self, folder: &str) -> bool {
+        let folder = Path::new(folder);
+        chain_ok(folder) && fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir())
     }
 
     fn is_file(&mut self, path: &str) -> bool {
@@ -346,6 +353,19 @@ mod tests {
         let dir = std::env::temp_dir();
         assert!(!chain_ok(&dir.join("iptables")));
         assert!(!chain_ok(Path::new("relative/iptables")));
+    }
+
+    #[test]
+    fn the_remote_folder_must_be_roots_alone_all_the_way_down() {
+        let mut tv = Tv::default();
+        assert!(tv.root_only("/"));
+        assert!(tv.root_only("/usr/bin"));
+        let tmp = std::env::temp_dir();
+        assert!(!tv.root_only(&tmp.to_string_lossy()), "everyone's");
+        assert!(!tv.root_only("/proc/self"), "a link");
+        assert!(!tv.root_only("/etc/passwd"), "a file");
+        assert!(!tv.root_only("/no/such/folder"));
+        assert!(!tv.root_only("usr/bin"));
     }
 
     /// The fields of `/proc/PID/stat` after the command's name.

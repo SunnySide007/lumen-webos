@@ -15,9 +15,11 @@
 //! 2. a server running already: say so, with its pid, and succeed. A
 //!    server is found by its command line, as the scripts find it, and
 //!    must run as root or uid 61101 ([`is_server`]);
-//! 3. every file `tools/remote.sh web install` copies, and `web.conf`'s
-//!    `listen`, `allow` and `name` lines, read as web-start.sh's sed did and
-//!    then checked as the server checks its flags, with the port 8443;
+//! 3. every file `tools/remote.sh web install` copies; the remote folder
+//!    and each above it real folders, root's, that no one else may write,
+//!    before anything in it is read or run; and `web.conf`'s `listen`,
+//!    `allow` and `name` lines, read as web-start.sh's sed did and then
+//!    checked as the server checks its flags, with the port 8443;
 //! 4. uid and gid 61101 in neither /etc/passwd nor /etc/group, and no
 //!    process running as uid 61101;
 //! 5. nothing listening on tcp 8443 (/proc/net/tcp and tcp6);
@@ -106,6 +108,9 @@ pub trait Os {
     /// A line on stderr.
     fn warn(&mut self, line: &str);
     fn kill_switch(&mut self) -> bool;
+    /// A real folder, root's, that no one else may write, as is every
+    /// folder above it, with no link on the way.
+    fn root_only(&mut self, folder: &str) -> bool;
     /// A plain file, through any link, as `[ -f ]`.
     fn is_file(&mut self, path: &str) -> bool;
     /// A file's text, capped, or `None` if it can't be read.
@@ -371,6 +376,11 @@ fn check(os: &mut dyn Os) -> Result<Option<Conf>, String> {
         if !os.is_file(&path) {
             return Err(format!("no {path}: tools/remote.sh web install first"));
         }
+    }
+    if !os.root_only(DIR) {
+        return Err(format!(
+            "{DIR}, or a folder above it, is a link, not root's, or others may write it; nothing done"
+        ));
     }
     let conf = Conf::parse(&os.read(CONF).unwrap_or_default())?;
     let (uid, gid) = USER;
