@@ -1,7 +1,7 @@
 #!/bin/sh
-# Runs `make check` in the build container before anything is pushed. CI runs
-# only on pull requests and release tags, so this is the gate for everything
-# else. Turn it on once per clone (worktrees share the setting):
+# Runs `make check` in the build container before anything is pushed, so a
+# failure is caught on the PC before CI sees it on a pull request or on main.
+# Turn it on once per clone (worktrees share the setting):
 #
 #   git config core.hooksPath .githooks
 set -eu

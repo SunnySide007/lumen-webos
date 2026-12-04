@@ -18,7 +18,9 @@ correctness and reversibility first, features second.
 ## Development loop
 
 Once per clone, turn on the pre-push hook, which runs `make check` before every
-push (CI runs only on pull requests and release tags):
+push. CI runs it again on pull requests, on every push to main and on release
+tags, then builds the TV's IPK and binaries and keeps them as an artifact
+(`lumen-tv-<commit>`):
 
 ```sh
 git config core.hooksPath .githooks
