@@ -17,11 +17,14 @@
 //!   and which clock the compositor stamps them on.
 //! * `probe`: the GPU plan's gate, measured in an ES 3 context.
 //!
-//! SDL stays the default (`Platform::Sdl`). The Wayland path is chosen per
-//! run with `{"platform":"wayland"}` in the launch parameters, `--platform
-//! wayland`, `LUMEN_PLATFORM=wayland` or a `platform` file beside the
-//! executable (`make ipk PLATFORM=wayland`), and falls back to SDL if the
-//! compositor or a library is missing. It is the TV's, built on Linux only.
+//! On the TV the Wayland path is the default: since M4 every IPK carries a
+//! `platform` file beside the executable, `wayland` unless it was built
+//! with `make ipk PLATFORM=sdl`. A run may still choose either path with
+//! `{"platform":…}` in the launch parameters, `--platform` or
+//! `LUMEN_PLATFORM`, which win over the file. With no choice at all (the
+//! sim, a build run without the file) it is SDL (`Platform::Sdl`). The
+//! Wayland path falls back to SDL if the compositor or a library is
+//! missing. It is the TV's, built on Linux only.
 
 // The Wayland path is the TV's, so its parts build on Linux only (the
 // container's checks and tests run there); elsewhere the switch logs that it

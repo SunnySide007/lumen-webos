@@ -7,8 +7,8 @@
 //! copy writable by every app, since every developer-mode jail mounts
 //! `/media/developer` read-write; and it makes the icon copy refuse after
 //! every boot. lumend puts back the modes the IPK installs
-//! (`tools/ipk/fix_modes.py`): folders 0755, `lumen-shell` and
-//! `lumen-icons.sh` 0755, every other file 0644. It acts after LG's job
+//! (`tools/ipk/fix_modes.py`): folders 0755, `lumen-shell` 0755, every
+//! other file 0644. It acts after LG's job
 //! because it acts on the kernel's word: inotify tells it when a mode
 //! changes in a folder it watches, and it walks the folder again three
 //! seconds after the last change.
@@ -37,8 +37,10 @@ use std::ffi::OsStr;
 use crate::fsat::{Dir, open_regular};
 use crate::paths::{APP_ID, DEV_APPS, Root, SHARED};
 
-/// The files the IPK installs executable, at the top of Lumen's folder.
-pub const EXEC: [&str; 2] = ["lumen-shell", "lumen-icons.sh"];
+/// The files the IPK installs executable, at the top of Lumen's folder:
+/// the shell alone, since lumend copies the icons and reads the Privacy
+/// panel's fields itself.
+pub const EXEC: [&str; 1] = ["lumen-shell"];
 /// The icon copy's lock: a link by design (icons.rs).
 const LOCK: &str = "lg-icons.lock";
 const MAX_ENTRIES: usize = 20_000;
@@ -254,7 +256,9 @@ mod tests {
         let mut watched = 0;
         let report = fix(&root, &mut |_| watched += 1).unwrap();
         assert_eq!(mode(&app.join("lumen-shell")), 0o755);
-        assert_eq!(mode(&app.join("lumen-icons.sh")), 0o755);
+        // The script an older IPK carried, if a folder still holds one, is
+        // no longer anything's to run.
+        assert_eq!(mode(&app.join("lumen-icons.sh")), 0o644);
         assert_eq!(mode(&app.join("appinfo.json")), 0o644);
         assert_eq!(mode(&app.join("art/hero.png")), 0o644);
         assert_eq!(

@@ -426,7 +426,8 @@ These cost little or nothing per frame and do the most for the look:
    inputs show a letter. Reaching their icons needs root, for example a copy
    made through Homebrew Channel's `exec`, so it waits for the owner's OK
    (shell-mvp.md, "Still open" 4). Built on 2026-10-23 (4f3dfc5,
-   docs/specs/icons.md), not yet run on the TV. The B9's developer folders
+   docs/specs/icons.md) and run on the B9 that day; since M5 `lumend` makes
+   the copy, not a script in Lumen's folder. The B9's developer folders
    are writable by anyone (`/media/developer` and its `apps` by LG's
    developer mode, the rest by unfixed IPKs), so the copy checks only the
    folders our installs set and pins its own before writing (the owner's
@@ -735,7 +736,7 @@ Four lines, each a label and a value, the value amber when it wants a look:
 
 | Line | Values |
 |------|--------|
-| Lumen Guard | Blocking, Logging only, Not running (its status file is over 60 s old), Not installed |
+| Lumen Guard | Blocking, Logging only, Unknown mode, Not running (its status file is over 60 s old), Not installed |
 | Today | "512 of 6,789 lookups blocked", or "… would be blocked" while Guard only logs |
 | LG's reporting | All stopped, "1 of 4 jobs running", Unknown |
 | Port 11111 | Closed, Open, Unknown |
@@ -746,20 +747,24 @@ judges them: a `REJECT` or `DROP` of tcp `dpt:11111` in `INPUT`, and a job
 running only if `initctl status` says ` start/`.
 
 **Where the panel's data comes from.** Each time the panel opens, the shell
-asks Homebrew Channel's `exec`, on a thread of its own, to run
-`lumen-privacy-read.sh`, which the IPK ships beside `lumen-icons.sh` and
-which the shell names by its fixed path, with no arguments. As root, it
-prints Guard's status file (`/var/lib/lumen/guard/status`), a `--- rules`
-line, `iptables -L INPUT -n`, a `--- jobs` line, and `initctl status` for
-crashreportd, rdxd, uploadd and remotelogger. It writes nothing, starts and
-stops nothing, and leaves any part it cannot read empty; `lumen-core`'s
-`privacy.rs` parses the output. The panel says "Reading…" meanwhile, and
-"Can't read: no answer" if `exec` fails or takes over 10 s. This is the
-simplest source that needs no new root daemon part: the jailed shell can't
-read `/var/lib/lumen` itself, `lumend` isn't installed on the B9, and its
-`status` request carries no Guard counts (adding them would be a
-lumend-side change). `lumen-ctl privacy.state` reads the same things for
-the phone and the PC.
+asks `lumend`'s `status` over its socket (`lumen-shell`'s `lumend.rs`;
+`lumend-proto` version 2), on a thread of its own, so the home loop never
+waits. As root, `lumend` reads Guard's status file
+(`/var/lib/lumen/guard/status`: only its mode, its `updated` time and
+today's three counts leave it), `iptables -L INPUT -n`, and `initctl
+status` for crashreportd, rdxd, uploadd and remotelogger
+(`lumend/src/privacy.rs`). It writes nothing, starts and stops nothing,
+reads at most once in 5 s however often the panel opens, and calls any
+part it cannot read unknown. The panel says "Reading…" meanwhile, and
+"Can't read: no lumend" (or "not lumend", "lumend refused", "lumend
+unreachable", "no answer") if the socket is missing, root is not at its
+end, `lumend` refuses or its `hello` takes over 2 s, the connect takes
+over 2 s, or no answer comes in 30 s. The jailed shell can't read
+`/var/lib/lumen` itself.
+Until M5 the read was a script, `lumen-privacy-read.sh`, that the shell
+had Homebrew Channel's `exec` run as root from Lumen's folder, which LG's
+developer mode makes 0777 at every boot (icons.md, "Who copies").
+`lumen-ctl privacy.state` reads the same things for the phone and the PC.
 
 **Motion** (Reduce Motion, decision 7). One switch, "Reduce Motion", green
 while it is on, with a note under it: "Stops tilt, light sweep, parallax,

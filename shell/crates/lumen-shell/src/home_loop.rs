@@ -344,6 +344,8 @@ pub fn run<E: Events, S: Screen, W: WallClock, L: Launcher>(
                 time_due.filter(|_| shell.visible),
                 // The Privacy read's answer, on its way.
                 shell.privacy_poll_at(clock.now()),
+                // A new list, once the icon copy is made.
+                shell.icons_poll_at(clock.now()),
             ]
             .into_iter()
             .flatten()
@@ -400,6 +402,7 @@ pub fn run<E: Events, S: Screen, W: WallClock, L: Launcher>(
             info!("{line}");
         }
         shell.poll_privacy();
+        shell.poll_icons();
         if !shell.visible
             && let Some(start) = start_line.take()
         {

@@ -537,6 +537,40 @@ fn up_from_the_row_reaches_the_gear_and_down_or_back_leaves_it() {
 }
 
 #[test]
+fn a_new_list_brings_icons_the_first_lacked_and_moves_nothing() {
+    let mut sim = Sim::mock();
+    sim.presses(&[RIGHT, RIGHT]);
+    sim.settle();
+    let focused = sim.home.focused();
+    let before: Vec<AppId> = sim.home.apps().iter().map(|a| a.id.clone()).collect();
+    assert!(!sim.draw_if_needed(), "settled");
+    let mut listed = mock_apps();
+    listed[0].icon = Some("/copy/netflix.png".into());
+    listed[2].icon = Some("/copy/youtube.png".into());
+    // An app the home doesn't hold is no tile of it.
+    listed.push(App::new("new.app", "New", AppKind::App).with_icon("/copy/new.png"));
+    assert_eq!(sim.home.set_icons(&listed), 2);
+    assert!(sim.draw_if_needed(), "the tiles draw again");
+    let apps = sim.home.apps();
+    assert_eq!(
+        apps[0].icon.as_deref(),
+        Some(std::path::Path::new("/copy/netflix.png"))
+    );
+    assert_eq!(
+        apps[2].icon.as_deref(),
+        Some(std::path::Path::new("/copy/youtube.png"))
+    );
+    let after: Vec<AppId> = apps.iter().map(|a| a.id.clone()).collect();
+    assert_eq!(after, before);
+    assert_eq!(sim.home.focused(), focused);
+    // The same again changes nothing; a list without them takes none away.
+    assert_eq!(sim.home.set_icons(&listed), 0);
+    assert!(!sim.draw_if_needed());
+    assert_eq!(sim.home.set_icons(&mock_apps()), 0);
+    assert!(sim.home.apps()[0].icon.is_some());
+}
+
+#[test]
 fn ok_on_the_gear_opens_the_control_center_and_back_closes_it() {
     let mut sim = Sim::full();
     sim.presses(&[UP]);
@@ -555,10 +589,10 @@ fn ok_on_the_gear_opens_the_control_center_and_back_closes_it() {
     assert_eq!(view.motion.len(), 1);
     assert!(view.motion[0].focused);
 
-    sim.home.set_privacy(Reading::Failed("no exec".into()));
+    sim.home.set_privacy(Reading::Failed("no lumend".into()));
     assert_eq!(
         sim.home.view().control.expect("open").privacy[0].value,
-        "Can't read: no exec"
+        "Can't read: no lumend"
     );
 
     assert_eq!(sim.press(BACK), None);

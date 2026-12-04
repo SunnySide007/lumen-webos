@@ -4,6 +4,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::privacy::State;
+
 /// A webOS app ID, such as `netflix` or `com.webos.app.hdmi1`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AppId(String);
@@ -87,10 +89,29 @@ pub trait Launcher {
     /// this launcher can; `take_privacy` gives the answer when it comes.
     fn read_privacy(&mut self) {}
 
-    /// The read `read_privacy` started, once it is done: the reader's
-    /// output for `privacy::parse`, or why there is none. `None` while it
-    /// is still coming, or if no read was started.
-    fn take_privacy(&mut self) -> Option<Result<String, String>> {
+    /// The read `read_privacy` started, once it is done: what the panel
+    /// shows, or why there is none. `None` while it is still coming, or if
+    /// no read was started.
+    fn take_privacy(&mut self) -> Option<Result<State, String>> {
+        None
+    }
+
+    /// Whether a new list may still come from `take_relisted`: the icons
+    /// the jail can read changed after `list`, as when the icon copy is
+    /// made after an install (docs/specs/icons.md).
+    fn relist_pending(&self) -> bool {
+        false
+    }
+
+    /// How soon `take_relisted` asks for the icon copy again, when nothing
+    /// is on its way now but a later ask may bring a copy.
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// The apps listed again, once, if they were: the same apps, some with
+    /// an icon they lacked. Called at each pass of the home loop.
+    fn take_relisted(&mut self) -> Option<Vec<App>> {
         None
     }
 }
@@ -110,8 +131,20 @@ impl<L: Launcher + ?Sized> Launcher for Box<L> {
         (**self).read_privacy();
     }
 
-    fn take_privacy(&mut self) -> Option<Result<String, String>> {
+    fn take_privacy(&mut self) -> Option<Result<State, String>> {
         (**self).take_privacy()
+    }
+
+    fn relist_pending(&self) -> bool {
+        (**self).relist_pending()
+    }
+
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        (**self).ask_again_in()
+    }
+
+    fn take_relisted(&mut self) -> Option<Vec<App>> {
+        (**self).take_relisted()
     }
 }
 
@@ -146,11 +179,15 @@ pub struct MockLauncher {
     apps: Vec<App>,
     launched: Vec<AppId>,
     failing: Option<AppId>,
-    /// What a Privacy read answers: `None`, the B9's answer as it would be
-    /// now (G2 blocking, S1 in place).
-    privacy: Option<Result<String, String>>,
+    /// What a Privacy read answers: `None`, the B9's answer (G2 blocking,
+    /// S1 in place).
+    privacy: Option<Result<State, String>>,
     /// The answer of the read started, until taken.
-    privacy_due: Option<Result<String, String>>,
+    privacy_due: Option<Result<State, String>>,
+    /// A new list to come, until taken.
+    relisted: Option<Vec<App>>,
+    /// When it asks for the icon copy again, as luna's launcher would.
+    ask_again: Option<std::time::Duration>,
 }
 
 impl Default for MockLauncher {
@@ -188,11 +225,26 @@ impl MockLauncher {
             failing: None,
             privacy: None,
             privacy_due: None,
+            relisted: None,
+            ask_again: None,
         }
     }
 
+    /// The apps `take_relisted` gives once, as if the icon copy changed
+    /// after the first list.
+    pub fn with_relisted(mut self, apps: Vec<App>) -> Self {
+        self.relisted = Some(apps);
+        self
+    }
+
+    /// An ask for the icon copy again, `wait` from any moment.
+    pub fn with_ask_again(mut self, wait: std::time::Duration) -> Self {
+        self.ask_again = Some(wait);
+        self
+    }
+
     /// What a Privacy read answers from now on, in place of the B9's.
-    pub fn with_privacy(mut self, answer: Result<String, String>) -> Self {
+    pub fn with_privacy(mut self, answer: Result<State, String>) -> Self {
         self.privacy = Some(answer);
         self
     }
@@ -264,34 +316,25 @@ impl Launcher for MockLauncher {
         let answer = self
             .privacy
             .clone()
-            .unwrap_or_else(|| Ok(b9_privacy(unix_now())));
+            .unwrap_or_else(|| Ok(crate::privacy::b9()));
         self.privacy_due = Some(answer);
     }
 
-    fn take_privacy(&mut self) -> Option<Result<String, String>> {
+    fn take_privacy(&mut self) -> Option<Result<State, String>> {
         self.privacy_due.take()
     }
-}
 
-/// Seconds since the epoch by the system clock; 0 before it.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
+    fn relist_pending(&self) -> bool {
+        self.relisted.is_some()
+    }
 
-/// What `lumen-privacy-read.sh` prints on a B9 with G2 blocking and S1 in
-/// place, Guard's file written at `updated`.
-fn b9_privacy(updated: u64) -> String {
-    format!(
-        "version 0.2.0\nmode block\nupdated {updated}\nday 2026-11-08\nlookups_today 6789\n\
-         would_block_today 0\nblocked_today 512\n{}\n\
-         REJECT     tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:11111\n{}\n\
-         crashreportd stop/waiting\nrdxd stop/waiting\nuploadd stop/waiting\n\
-         remotelogger stop/waiting\n",
-        crate::privacy::RULES_MARK,
-        crate::privacy::JOBS_MARK,
-    )
+    fn ask_again_in(&self) -> Option<std::time::Duration> {
+        self.ask_again
+    }
+
+    fn take_relisted(&mut self) -> Option<Vec<App>> {
+        self.relisted.take()
+    }
 }
 
 #[cfg(test)]
@@ -303,15 +346,15 @@ mod tests {
         let mut mock = MockLauncher::default();
         assert_eq!(mock.take_privacy(), None, "none asked for");
         mock.read_privacy();
-        let out = mock.take_privacy().expect("at once").expect("an answer");
-        let state = crate::privacy::parse(&out, unix_now());
+        let state = mock.take_privacy().expect("at once").expect("an answer");
         let guard = state.guard.expect("Guard");
-        assert!(guard.running && guard.mode == "block");
+        assert!(guard.running && guard.mode == crate::privacy::Mode::Block);
         assert_eq!(
             (state.port_closed, state.jobs_running),
             (Some(true), Some(0))
         );
         assert_eq!(mock.take_privacy(), None, "once");
+        assert!(!mock.relist_pending() && mock.take_relisted().is_none());
         let mut failing = MockLauncher::default().with_privacy(Err("no answer".to_owned()));
         failing.read_privacy();
         assert_eq!(failing.take_privacy(), Some(Err("no answer".to_owned())));

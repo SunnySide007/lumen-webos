@@ -13,7 +13,7 @@ TV through `tools/tv.sh script`, from [tools/takeover.sh](../tools/takeover.sh);
 |---|---|---|
 | The setting | `apply.sh`, `undo.sh`, `status.sh` | Ready; the TV already has it on, set by hand |
 | The boot hook | `lumen-home`, `home-apply.sh` | Installed on the B9 on 2026-10-31 at 17:42 UTC, after its by-hand run and the owner's yes; it closed LG's Home at the next power-on ([b9.md, "Home"](../docs/device/b9.md#home)) |
-| The LG Home tile | in the shell, and its icon in `packaging/shell/lumen-icons.sh` | Built and tested on the PC; not yet on the TV |
+| The LG Home tile | in the shell, and its icon in `lumend`'s icon copy (`shell/crates/lumend/src/icons.rs`) | Built and tested on the PC; not yet on the TV |
 | The long-Home filter | `filters/lumen-home.js`, `filter-*.sh` | Built and tested on the PC, delivered inert: the owner's decision |
 
 ## The setting
@@ -96,7 +96,7 @@ point is LG's Home (`shell/crates/lumen-shell/src/luna.rs`). It is there
 even when `listApps` fails, and it launches like any other tile:
 `applicationManager/launch` with no parameters. Its colour and icon come
 from its `listApps` entry; the jail can't read LG Home's folder, so
-`packaging/shell/lumen-icons.sh` copies the icon from its fixed path,
+`lumend`'s icon copy takes the icon from its fixed path,
 `/usr/palm/applications/com.webos.app.home/assets/icon.png`
 ([icons.md](../docs/specs/icons.md)). That is the escape hatch that needs
 neither SSH nor the filter. The boot hook leaves LG's Home alone while it is

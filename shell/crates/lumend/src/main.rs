@@ -21,7 +21,7 @@ use lumend::run::Spawn;
 use lumend::senders::{self, SENDERS, Tv};
 use lumend::sys::luna::Luna;
 use lumend::{groups, icons, link, modes, s1, say};
-use lumend_proto::Part;
+use lumend_proto::{Icons, Part};
 
 const USAGE: &str = "\
 usage: lumend COMMAND
@@ -31,6 +31,8 @@ usage: lumend COMMAND
   status          the daemon's status
   check           what lumend would use, read only
   groups          the permission groups that hold each method lumend calls
+  icons           LG's icons copied into Lumen's folder now, beside the
+                  daemon or without it (after an install; icons must be on)
   try PART [SENDER...]   one part once, by hand (the daemon must not run);
                   `try shell preload` launches with SAM's preload instead
   undo PART       a part's undo; `undo all` undoes every part
@@ -40,6 +42,8 @@ PART is one of: s1 senders lg-home icons modes shell screen-off link";
 /// How long `start` waits for the daemon's `ready`.
 const READY_WAIT: Duration = Duration::from_secs(10);
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `icons` waits its turn while another copy runs.
+const ICONS_WAIT: Duration = Duration::from_secs(90);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
                 .for_each(|l| println!("{l}"));
             Ok(())
         }
+        ["icons"] => root_only().and_then(|()| icons_now()),
         ["try", part, senders @ ..] => root_only().and_then(|()| try_part(part, senders)),
         ["undo", part] => root_only().and_then(|()| undo_part(part)),
         ["link-probe", jail, uid, gid] => root_only().and_then(|()| link_probe(jail, uid, gid)),
@@ -296,6 +301,38 @@ fn check() -> Result<(), String> {
         Err(e) => println!("bus: {e}"),
     }
     Ok(())
+}
+
+/// `icons`: a copy now, as the daemon makes it, for a tool that has just
+/// installed Lumen (the bench) and wants every icon before it launches.
+/// It runs beside the daemon: the copy's own lock keeps the two apart, and
+/// it waits its turn while the daemon's runs. Like the daemon it copies
+/// only with icons on in lumend.conf and no kill switch.
+fn icons_now() -> Result<(), String> {
+    let root = Root::tv();
+    if daemon::kill_switch(&root) {
+        return Err(format!(
+            "the kill switch {KILL_DIR}/{KILL_NAME} exists; nothing copied"
+        ));
+    }
+    let (conf, _) = Conf::load(&root).map_err(|e| format!("lumend.conf: {e}"))?;
+    if !conf.on(Part::Icons) {
+        return Err("icons is off in lumend.conf; nothing copied".to_owned());
+    }
+    let bus = bus()?;
+    let deadline = Instant::now() + ICONS_WAIT;
+    loop {
+        let result = icons::copy(&root, bus.as_ref());
+        if matches!(result, Ok(Icons::Busy)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        println!("{}", lumend::log::clean(&icons::describe(&result)));
+        return match result {
+            Ok(Icons::Changed { .. } | Icons::Unchanged) => Ok(()),
+            _ => Err("no copy made".to_owned()),
+        };
+    }
 }
 
 /// `try` and `undo` hold the daemon's lock, so neither runs beside it.

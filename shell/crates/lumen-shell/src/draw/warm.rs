@@ -40,8 +40,8 @@ const SUBTITLES: [&str; 8] = [
 /// and the thousands' comma included.
 const PRIVACY_VALUES: [&str; 8] = [
     "Reading…",
-    "Blocking, Logging only, Not running, Not installed",
-    "Can't read: no answer, no output, the read stopped",
+    "Blocking, Logging only, Not running, Not installed, Unknown mode",
+    "Can't read: no lumend, not lumend, lumend refused, no answer",
     "0123456789 of 0123456789 lookups blocked, would be blocked",
     "No lookups counted",
     "All stopped, 1 of 4 jobs running",

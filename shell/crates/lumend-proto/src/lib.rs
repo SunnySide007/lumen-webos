@@ -15,16 +15,26 @@
 //!
 //! | Line | What for |
 //! |---|---|
-//! | `hello 1` | first, always: the protocol version |
-//! | `status` | each part's state, for the Privacy panel |
+//! | `hello 2` | first, always: the protocol version |
+//! | `status` | each part's state, Lumen Guard's counts and S1's state, for the Privacy panel |
 //! | `icons` | refresh the copy of LG's icons in Lumen's folder |
 //! | `screen-off` | LG's Screen Off, after the screensaver's two hours (decision 16) |
 //! | `leaving` | the shell is about to exit on purpose: don't start it again |
 //!
-//! `lumend` answers each in order ([`Reply`]), and may send one event
-//! unasked: `relaunch home-key` or `relaunch other`, when SAM starts Lumen
-//! again while it runs (a Home press with Lumen in front, if the B9 reports
-//! one to a root subscriber).
+//! `lumend` answers each request once ([`Reply`]). Each kind of request has
+//! its own kind of reply, and a slow one (an icon copy) may be answered
+//! after a quick one asked later, so the shell pairs them by kind, not by
+//! order. It may also send two events unasked: `relaunch home-key` or
+//! `relaunch other`, when SAM starts Lumen again while it runs (a Home press
+//! with Lumen in front, if the B9 reports one to a root subscriber), and,
+//! to a shell that said `hello`, `icons changed <n> <m>` when a copy it did
+//! not ask for changed Lumen's folder, or `icons recent` when a copy
+//! another made (a `lumend icons` by hand) came into it. An `icons` reply
+//! with no `icons` asked is that event.
+//!
+//! Version 2 (M5) added Guard's and S1's fields to `status`, which the
+//! shell had read through Homebrew Channel's `exec` and a script before,
+//! and `icons recent`.
 
 #![deny(unsafe_code)]
 
@@ -36,9 +46,17 @@ use std::fmt;
 use std::io::{self, BufRead, Read};
 
 /// The protocol's version, the number in `hello`.
-pub const VERSION: u32 = 1;
-/// The longest line either side sends or accepts, without its `\n`.
-pub const MAX_LINE: usize = 160;
+pub const VERSION: u32 = 2;
+/// The longest line either side sends or accepts, without its `\n`: the
+/// longest `status` is 224 bytes.
+pub const MAX_LINE: usize = 256;
+/// The most any count in a line says: nine digits, as every number.
+pub const MAX_COUNT: u32 = 999_999_999;
+/// Lumen Guard rewrites its status file every 10 s: one older than this
+/// means it has stopped.
+pub const GUARD_STALE_SECS: u64 = 60;
+/// How many jobs privacy stage S1 holds down (lumend's `s1::JOBS`).
+pub const S1_JOBS: u8 = 4;
 /// The socket's path as the shell sees it, inside its jail.
 pub const SOCKET_IN_JAIL: &str = "/var/lumen/lumend.sock";
 /// The same folder, one name a level, from the jail's root: `lumend` walks
@@ -162,12 +180,188 @@ impl Parts {
     pub fn set(&mut self, part: Part, state: State) {
         self.0[part as usize] = state;
     }
+
+    /// `s1=on senders=off …`, every part in [`Part::ALL`]'s order: the
+    /// words after `status`, and lumend's status file's line.
+    pub fn words(&self) -> String {
+        Part::ALL
+            .iter()
+            .map(|p| format!("{}={}", p.name(), self.get(*p).name()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 impl Default for Parts {
     fn default() -> Self {
         Self([State::Off; 8])
     }
+}
+
+/// Lumen Guard's mode, as its status file says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardMode {
+    /// G1: it only logs.
+    Log,
+    /// G2: it blocks.
+    Block,
+    /// A word lumend doesn't know; it is not passed on.
+    Other,
+}
+
+impl GuardMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Block => "block",
+            Self::Other => "other",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Log, Self::Block, Self::Other]
+            .into_iter()
+            .find(|m| m.name() == name)
+    }
+}
+
+/// What the Privacy panel shows of Lumen Guard's status file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guard {
+    pub mode: GuardMode,
+    /// Whether the file was rewritten within [`GUARD_STALE_SECS`] of the
+    /// read.
+    pub running: bool,
+    /// Today's counts, each at most [`MAX_COUNT`].
+    pub lookups_today: u32,
+    pub blocked_today: u32,
+    pub would_block_today: u32,
+}
+
+/// What the Privacy panel shows (docs/specs/privacy.md, G5): Guard, and how
+/// privacy stage S1 stands, read by lumend as root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Privacy {
+    /// `None` without a status file lumend trusts: Guard is not installed,
+    /// or never ran.
+    pub guard: Option<Guard>,
+    /// Whether the rule rejecting tcp 11111 from the LAN is in; `None` if
+    /// the chain could not be listed.
+    pub port_closed: Option<bool>,
+    /// How many of S1's [`S1_JOBS`] jobs run; `None` if `initctl` said
+    /// nothing of any of them.
+    pub jobs_running: Option<u8>,
+}
+
+/// The answer to `status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Status {
+    pub parts: Parts,
+    pub privacy: Privacy,
+}
+
+impl Status {
+    /// The words after `status`: the parts, then the privacy fields, each
+    /// always there, in a fixed order.
+    fn words(&self) -> String {
+        let p = &self.privacy;
+        let (mode, up, counts) = match p.guard {
+            None => ("none", false, [0; 3]),
+            Some(g) => (
+                g.mode.name(),
+                g.running,
+                [g.lookups_today, g.blocked_today, g.would_block_today],
+            ),
+        };
+        let port = match p.port_closed {
+            Some(true) => "closed",
+            Some(false) => "open",
+            None => "unknown",
+        };
+        let jobs = p
+            .jobs_running
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        format!(
+            "{} guard={mode} guard-up={} lookups={} blocked={} would-block={} port={port} jobs={jobs}",
+            self.parts.words(),
+            if up { "yes" } else { "no" },
+            counts[0].min(MAX_COUNT),
+            counts[1].min(MAX_COUNT),
+            counts[2].min(MAX_COUNT),
+        )
+    }
+
+    /// The words after `status`, checked: anything but the one line
+    /// [`Status::words`] makes is refused.
+    fn parse(words: &[&str]) -> Result<Self, ProtoError> {
+        let n = Part::ALL.len();
+        if words.len() != n + 7 {
+            return Err(ProtoError::Unknown);
+        }
+        let mut parts = Parts::default();
+        for (word, part) in words[..n].iter().zip(Part::ALL) {
+            parts.set(
+                part,
+                State::from_name(field(word, part.name())?).ok_or(ProtoError::Unknown)?,
+            );
+        }
+        let rest = &words[n..];
+        let mode = field(rest[0], "guard")?;
+        let up = match field(rest[1], "guard-up")? {
+            "yes" => true,
+            "no" => false,
+            _ => return Err(ProtoError::Unknown),
+        };
+        let lookups = number(field(rest[2], "lookups")?)?;
+        let blocked = number(field(rest[3], "blocked")?)?;
+        let would = number(field(rest[4], "would-block")?)?;
+        let guard = if mode == "none" {
+            // One line for one status: no Guard, no counts.
+            if up || lookups != 0 || blocked != 0 || would != 0 {
+                return Err(ProtoError::Unknown);
+            }
+            None
+        } else {
+            Some(Guard {
+                mode: GuardMode::from_name(mode).ok_or(ProtoError::Unknown)?,
+                running: up,
+                lookups_today: lookups,
+                blocked_today: blocked,
+                would_block_today: would,
+            })
+        };
+        let port_closed = match field(rest[5], "port")? {
+            "closed" => Some(true),
+            "open" => Some(false),
+            "unknown" => None,
+            _ => return Err(ProtoError::Unknown),
+        };
+        let jobs_running = match field(rest[6], "jobs")? {
+            "unknown" => None,
+            n => {
+                let n = number(n)?;
+                if n > u32::from(S1_JOBS) {
+                    return Err(ProtoError::Unknown);
+                }
+                Some(n as u8)
+            }
+        };
+        Ok(Self {
+            parts,
+            privacy: Privacy {
+                guard,
+                port_closed,
+                jobs_running,
+            },
+        })
+    }
+}
+
+/// The value of `name=value`, if the word is that field.
+fn field<'a>(word: &'a str, name: &str) -> Result<&'a str, ProtoError> {
+    word.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('='))
+        .ok_or(ProtoError::Unknown)
 }
 
 /// Why an icon copy failed, as a fixed word.
@@ -207,6 +401,9 @@ pub enum Icons {
     Unchanged,
     /// Another copy is running: this one was not made.
     Busy,
+    /// A copy ended moments ago: this one was not made (the shell's
+    /// requests start one copy in a while at most).
+    Recent,
     Failed(IconsFault),
     /// The part is switched off.
     Off,
@@ -267,7 +464,7 @@ pub enum Reply {
     Hello {
         version: u32,
     },
-    Status(Parts),
+    Status(Status),
     Icons(Icons),
     ScreenOff(ScreenOff),
     Leaving,
@@ -341,26 +538,14 @@ impl Reply {
             ["hello", v] => Self::Hello {
                 version: number(v)?,
             },
-            ["status", rest @ ..] => {
-                if rest.len() != Part::ALL.len() {
-                    return Err(ProtoError::Unknown);
-                }
-                let mut parts = Parts::default();
-                for (word, part) in rest.iter().zip(Part::ALL) {
-                    let (name, state) = word.split_once('=').ok_or(ProtoError::Unknown)?;
-                    if name != part.name() {
-                        return Err(ProtoError::Unknown);
-                    }
-                    parts.set(part, State::from_name(state).ok_or(ProtoError::Unknown)?);
-                }
-                Self::Status(parts)
-            }
+            ["status", rest @ ..] => Self::Status(Status::parse(rest)?),
             ["icons", "changed", c, r] => Self::Icons(Icons::Changed {
                 copied: number(c)?,
                 refused: number(r)?,
             }),
             ["icons", "unchanged"] => Self::Icons(Icons::Unchanged),
             ["icons", "busy"] => Self::Icons(Icons::Busy),
+            ["icons", "recent"] => Self::Icons(Icons::Recent),
             ["icons", "failed", f] => Self::Icons(Icons::Failed(
                 IconsFault::from_name(f).ok_or(ProtoError::Unknown)?,
             )),
@@ -381,21 +566,17 @@ impl Reply {
     pub fn line(&self) -> String {
         let text = match self {
             Self::Hello { version } => format!("hello {version}"),
-            Self::Status(parts) => {
-                let mut text = "status".to_owned();
-                for part in Part::ALL {
-                    text.push(' ');
-                    text.push_str(part.name());
-                    text.push('=');
-                    text.push_str(parts.get(part).name());
-                }
-                text
-            }
+            Self::Status(status) => format!("status {}", status.words()),
             Self::Icons(Icons::Changed { copied, refused }) => {
-                format!("icons changed {copied} {refused}")
+                format!(
+                    "icons changed {} {}",
+                    copied.min(&MAX_COUNT),
+                    refused.min(&MAX_COUNT)
+                )
             }
             Self::Icons(Icons::Unchanged) => "icons unchanged".to_owned(),
             Self::Icons(Icons::Busy) => "icons busy".to_owned(),
+            Self::Icons(Icons::Recent) => "icons recent".to_owned(),
             Self::Icons(Icons::Failed(f)) => format!("icons failed {}", f.name()),
             Self::Icons(Icons::Off) => "icons off".to_owned(),
             Self::ScreenOff(ScreenOff::Done) => "screen-off done".to_owned(),
@@ -440,20 +621,70 @@ pub fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
 
-    fn all_replies() -> Vec<Reply> {
+    /// The B9 with G2 blocking and S1 in place, one job back.
+    fn b9_status() -> Status {
         let mut parts = Parts::default();
         parts.set(Part::S1, State::On);
         parts.set(Part::Senders, State::Failed);
+        Status {
+            parts,
+            privacy: Privacy {
+                guard: Some(Guard {
+                    mode: GuardMode::Block,
+                    running: true,
+                    lookups_today: 6789,
+                    blocked_today: 512,
+                    would_block_today: 0,
+                }),
+                port_closed: Some(true),
+                jobs_running: Some(1),
+            },
+        }
+    }
+
+    /// The longest status there is.
+    fn longest_status() -> Status {
+        let guard = Guard {
+            mode: GuardMode::Other,
+            running: true,
+            lookups_today: MAX_COUNT,
+            blocked_today: MAX_COUNT,
+            would_block_today: MAX_COUNT,
+        };
+        Status {
+            parts: Parts([State::Failed; 8]),
+            privacy: Privacy {
+                guard: Some(guard),
+                port_closed: None,
+                jobs_running: None,
+            },
+        }
+    }
+
+    fn all_replies() -> Vec<Reply> {
+        let mut quiet = b9_status();
+        quiet.privacy.guard = Some(Guard {
+            mode: GuardMode::Log,
+            running: false,
+            lookups_today: 0,
+            blocked_today: 0,
+            would_block_today: 0,
+        });
+        quiet.privacy.port_closed = Some(false);
+        quiet.privacy.jobs_running = Some(S1_JOBS);
         vec![
-            Reply::Hello { version: 1 },
-            Reply::Status(parts),
-            Reply::Status(Parts::default()),
+            Reply::Hello { version: 2 },
+            Reply::Status(b9_status()),
+            Reply::Status(quiet),
+            Reply::Status(longest_status()),
+            Reply::Status(Status::default()),
             Reply::Icons(Icons::Changed {
                 copied: 81,
                 refused: 0,
             }),
             Reply::Icons(Icons::Unchanged),
             Reply::Icons(Icons::Busy),
+            Reply::Icons(Icons::Recent),
             Reply::Icons(Icons::Failed(IconsFault::Folders)),
             Reply::Icons(Icons::Failed(IconsFault::Luna)),
             Reply::Icons(Icons::Failed(IconsFault::Io)),
@@ -497,9 +728,75 @@ mod tests {
         let mut parts = Parts::default();
         parts.set(Part::Icons, State::On);
         assert_eq!(
-            Reply::Status(parts).line(),
-            "status s1=off senders=off lg-home=off icons=on modes=off shell=off screen-off=off link=off\n"
+            Reply::Status(Status {
+                parts,
+                privacy: Privacy::default()
+            })
+            .line(),
+            "status s1=off senders=off lg-home=off icons=on modes=off shell=off screen-off=off link=off \
+             guard=none guard-up=no lookups=0 blocked=0 would-block=0 port=unknown jobs=unknown\n"
         );
+        assert_eq!(
+            parts.words(),
+            "s1=off senders=off lg-home=off icons=on modes=off shell=off screen-off=off link=off"
+        );
+        assert_eq!(
+            Reply::Status(b9_status()).line(),
+            "status s1=on senders=failed lg-home=off icons=off modes=off shell=off screen-off=off link=off \
+             guard=block guard-up=yes lookups=6789 blocked=512 would-block=0 port=closed jobs=1\n"
+        );
+    }
+
+    #[test]
+    fn the_longest_status_fits_a_line_and_counts_are_capped() {
+        let line = Reply::Status(longest_status()).line();
+        assert_eq!(line.trim_end().len(), 224, "{line}");
+        assert!(line.trim_end().len() <= MAX_LINE);
+        let mut over = longest_status();
+        if let Some(g) = over.privacy.guard.as_mut() {
+            g.lookups_today = u32::MAX;
+        }
+        assert_eq!(Reply::Status(over).line(), line, "capped at nine digits");
+        let changed = Reply::Icons(Icons::Changed {
+            copied: u32::MAX,
+            refused: 1,
+        });
+        assert_eq!(changed.line(), "icons changed 999999999 1\n");
+    }
+
+    #[test]
+    fn a_status_is_refused_unless_every_field_is_there_in_its_place() {
+        let good = Reply::Status(b9_status()).line();
+        let good = good.trim_end();
+        assert!(Reply::parse(good).is_ok());
+        for (from, to) in [
+            ("guard=block", "guard=learn"),
+            ("guard-up=yes", "guard-up=maybe"),
+            ("lookups=6789", "lookups=06789"),
+            ("lookups=6789", "lookups=1234567890"),
+            ("lookups=6789", "lookup=6789"),
+            ("port=closed", "port=shut"),
+            ("jobs=1", "jobs=5"),
+            ("jobs=1", "jobs=-1"),
+            ("jobs=1", "jobs="),
+            (" jobs=1", ""),
+            ("blocked=512 would-block=0", "would-block=0 blocked=512"),
+        ] {
+            let bad = good.replace(from, to);
+            assert_ne!(bad, good);
+            assert!(Reply::parse(&bad).is_err(), "{bad}");
+        }
+        assert!(Reply::parse(&format!("{good} extra")).is_err());
+        // No Guard has no counts either: one line for one status.
+        let none = Reply::Status(Status::default()).line();
+        let none = none.trim_end();
+        assert!(Reply::parse(none).is_ok());
+        for bad in [
+            none.replace("guard-up=no", "guard-up=yes"),
+            none.replace("lookups=0", "lookups=1"),
+        ] {
+            assert!(Reply::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -527,6 +824,8 @@ mod tests {
             "status s1=on",
             "status senders=on s1=on lg-home=off icons=on modes=off shell=off screen-off=off link=off",
             "status s1=maybe senders=on lg-home=off icons=on modes=off shell=off screen-off=off link=off",
+            // Version 1's status, without the privacy fields.
+            "status s1=on senders=on lg-home=off icons=on modes=off shell=off screen-off=off link=off",
             "icons changed 1",
             "icons failed everything",
             "error",

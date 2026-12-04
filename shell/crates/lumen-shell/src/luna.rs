@@ -15,10 +15,12 @@
 //! IDs, titles, icon paths and colours come from other apps' appinfo, so they
 //! are checked, cleaned and confined here before the shell sees them.
 //!
-//! The jail cannot read most icons where luna says they are, so
-//! `lumen-icons.sh`, run as root through Homebrew Channel's `exec`, copies
-//! them into Lumen's own folder, each at its own path under `ICON_COPY`
-//! (docs/specs/icons.md). An icon is confined to its folder there too.
+//! The jail cannot read most icons where luna says they are, so lumend,
+//! root's daemon, copies them into Lumen's own folder, each at its own
+//! path under `ICON_COPY` (docs/specs/icons.md). An icon is confined to
+//! its folder there too. The launcher asks lumend for a copy after its
+//! first list, and lists again when a new one is made. The Privacy panel's
+//! read is lumend's too (`lumend.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -26,16 +28,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread::{JoinHandle, ScopedJoinHandle};
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
 use lumen_core::apps::{
     App, AppId, AppKind, LG_HOME, LG_HOME_TITLE, LaunchError, Launcher, clean_title,
 };
+use lumen_core::privacy;
+use lumend_proto::{GuardMode, Icons};
 use serde_json::{Value, json};
 
 use crate::info;
+use crate::lumend::{Answer, Ask, Link, Lumend};
 
 /// This app, which the list leaves out.
 pub const SELF_ID: &str = "io.github.sunnyside007.lumen.shell";
@@ -46,17 +51,6 @@ pub const PINNED: &[&str] = &["com.beb.plxnative"];
 const INPUT_ICONS: &str = "/usr/palm/plugins/inputapps";
 /// How long one call may take before it counts as failed.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the icon copy's `exec` may take: its `luna-send` alone may wait
-/// 4 s, and a first copy reads every icon. Nothing waits for it, and the
-/// script runs on if the call gives up. Not yet measured on the TV.
-const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the Privacy panel's read may take: `iptables` and four
-/// `initctl status`. Not yet measured on the TV; the panel says it failed
-/// past this.
-const PRIVACY_TIMEOUT: Duration = Duration::from_secs(10);
-/// The most of the Privacy read's output kept: Guard's file is under 1 KB,
-/// and the `INPUT` chain a few lines.
-const MAX_PRIVACY_BYTES: usize = 64 << 10;
 /// The largest reply kept. `listApps` is 170 KB on the B9.
 const MAX_REPLY: usize = 4 << 20;
 /// The longest app ID kept: an app's folder is named after its ID, so it is
@@ -72,33 +66,16 @@ const LIST_LAUNCH_POINTS: &str = "luna://com.webos.applicationManager/listLaunch
 const LIST_APPS: &str = "luna://com.webos.applicationManager/listApps";
 const LIST_INPUTS: &str = "luna://com.webos.service.eim/getAllInputStatus";
 const LAUNCH: &str = "luna://com.webos.applicationManager/launch";
-/// Homebrew Channel's root shell: `/bin/sh -c` its `command`, as root.
-const EXEC: &str = "luna://org.webosbrew.hbchannel.service/exec";
 
-/// LG's icons, copied by `lumen-icons.sh` into Lumen's folder on the TV,
-/// which the jail mounts: each at its own absolute path under this folder.
-/// The shell asks for a refresh only if it exists, so the first copy is made
-/// by hand (docs/safety.md, rule 3).
+/// LG's icons, copied by lumend into Lumen's folder on the TV, which the
+/// jail mounts: each at its own absolute path under this folder. lumend
+/// makes the first copy when its icons part is on (docs/specs/icons.md).
 const ICON_COPY: &str =
     "/media/developer/apps/usr/palm/applications/io.github.sunnyside007.lumen.shell/lg-icons";
-/// The one command the shell gives `exec`. It is fixed, and names the script
-/// the IPK ships: nothing in it comes from another app.
-const COPY_COMMAND: &str = "/bin/sh /media/developer/apps/usr/palm/applications/io.github.sunnyside007.lumen.shell/lumen-icons.sh";
-/// The command for the Control Center's Privacy panel, fixed the same way:
-/// the script the IPK ships, which only reads (Guard's status file, the
-/// `INPUT` chain and four jobs' status) and prints them for
-/// `lumen_core::privacy::parse`.
-const PRIVACY_COMMAND: &str = "/bin/sh /media/developer/apps/usr/palm/applications/io.github.sunnyside007.lumen.shell/lumen-privacy-read.sh";
 
 /// One call on the bus: a request and its single reply.
 pub trait Bus: Sync {
     fn call(&self, uri: &str, payload: &Value) -> Result<Value, String>;
-
-    /// A call that may wait up to `timeout` for its reply, where the bus has
-    /// a timeout of its own.
-    fn call_within(&self, uri: &str, payload: &Value, _timeout: Duration) -> Result<Value, String> {
-        self.call(uri, payload)
-    }
 }
 
 // libluna-service2's types, as lunaservice.h declares them. `watch.rs` (the
@@ -387,10 +364,6 @@ impl Bus for Ls2 {
     fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
         self.call_for(uri, payload, self.timeout)
     }
-
-    fn call_within(&self, uri: &str, payload: &Value, timeout: Duration) -> Result<Value, String> {
-        self.call_for(uri, payload, timeout)
-    }
 }
 
 impl Ls2 {
@@ -589,8 +562,8 @@ fn icon_of(
 /// LG's Home as a tile. It is there whatever `listApps` said: it is the way
 /// back to LG's Home, and LG's system image always has it. Its icon and
 /// colour come from its `listApps` entry, if there is one; the jail cannot
-/// read its folder, so the icon comes from the icon copy, which
-/// `lumen-icons.sh` gives it.
+/// read its folder, so the icon comes from the icon copy, which lumend
+/// gives it.
 fn lg_home(apps: &Value, confine: &dyn Fn(&Path, &Path) -> Option<PathBuf>) -> Entry {
     let entry = list(apps, "apps").find(|app| str_field(app, "id") == Some(LG_HOME));
     let icon = entry.and_then(|entry| {
@@ -745,27 +718,167 @@ fn timed(uri: &str, call: impl FnOnce() -> Result<Value, String>) -> Result<Valu
     reply
 }
 
-/// Lists and launches through luna.
+/// One list: the tiles, what was left out, and whether the icon copy was
+/// there to take icons from.
+struct Listed {
+    entries: Vec<Entry>,
+    skipped: Skipped,
+    copy: bool,
+}
+
+/// Asks for the three lists at once. Without launch points there is
+/// nothing to show; without `listApps` no icon can be confined, so the
+/// tiles show letters; without the inputs there are only apps. Icons the
+/// jail cannot read come from the icon copy, if there is one.
+fn list_all(bus: &dyn Bus, icon_copy: &Path) -> Result<Listed, String> {
+    let ask = &json!({});
+    let (points, apps, inputs) = std::thread::scope(|s| {
+        let spawn = move |uri: &'static str| {
+            std::thread::Builder::new().spawn_scoped(s, move || timed_call(bus, uri, ask))
+        };
+        let apps = spawn(LIST_APPS);
+        let inputs = spawn(LIST_INPUTS);
+        let points = timed_call(bus, LIST_LAUNCH_POINTS, ask);
+        (points, joined(apps), joined(inputs))
+    });
+    let points = points?;
+    let apps = apps.unwrap_or_else(|_| json!({}));
+    let inputs = inputs.unwrap_or_else(|_| json!({}));
+    let copy = icon_copy.is_dir().then_some(icon_copy);
+    let (entries, skipped) = entries(&points, &apps, &inputs, &confine_or_copied(copy));
+    Ok(Listed {
+        entries,
+        skipped,
+        copy: copy.is_some(),
+    })
+}
+
+/// The panel's state from lumend's answer.
+fn privacy_state(p: lumend_proto::Privacy) -> privacy::State {
+    privacy::State {
+        guard: p.guard.map(|g| privacy::Guard {
+            mode: match g.mode {
+                GuardMode::Log => privacy::Mode::Log,
+                GuardMode::Block => privacy::Mode::Block,
+                GuardMode::Other => privacy::Mode::Other,
+            },
+            lookups_today: u64::from(g.lookups_today),
+            blocked_today: u64::from(g.blocked_today),
+            would_block_today: u64::from(g.would_block_today),
+            running: g.running,
+        }),
+        port_closed: p.port_closed,
+        jobs_running: p.jobs_running.map(usize::from),
+    }
+}
+
+/// lumend's answer to `icons`, for the log: the bench waits for this line
+/// after an install (`tools/bench.sh`).
+fn describe_icons(answer: &Result<Icons, String>) -> String {
+    match answer {
+        Ok(Icons::Changed { copied, refused }) => {
+            format!("changed, {copied} copied, {refused} refused")
+        }
+        Ok(Icons::Unchanged) => "unchanged".to_owned(),
+        Ok(Icons::Busy) => "busy (another copy runs)".to_owned(),
+        Ok(Icons::Recent) => "made moments ago".to_owned(),
+        Ok(Icons::Failed(fault)) => format!("FAILED ({fault:?})"),
+        Ok(Icons::Off) => "off in lumend.conf".to_owned(),
+        // Sent, and nothing came back in time.
+        Err(why) if why == "no answer" => "asked, no answer in time".to_owned(),
+        Err(why) => format!("no answer: {why}"),
+    }
+}
+
+/// Whether lumend's answer to `icons` means the jail may read icons the
+/// list did not have: a copy made now or moments ago, or one found
+/// unchanged when the list found none.
+fn wants_relist(answer: &Result<Icons, String>, listed_with_copy: bool) -> bool {
+    match answer {
+        Ok(Icons::Changed { .. } | Icons::Recent) => true,
+        Ok(Icons::Unchanged) => !listed_with_copy,
+        _ => false,
+    }
+}
+
+/// How long after each answer that says nothing of a copy the launcher
+/// asks again: lumend missing or refusing (a socket made again as the
+/// shell starts), silent, or another copy under way. Then it stops; lumend
+/// still says unasked when a copy changes Lumen's folder.
+const ASK_AGAIN: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+];
+
+/// Whether an answer to `icons` is worth asking again: one that said
+/// nothing of the copy. A copy that failed, or `icons` off, is lumend's to
+/// try again, and it says when one works.
+fn wants_ask_again(answer: &Result<Icons, String>) -> bool {
+    matches!(answer, Err(_) | Ok(Icons::Busy))
+}
+
+/// After the kept connection ends (lumend stopped or started again), how
+/// often the launcher asks for the copy, which connects again, and how
+/// many times while no lumend answers: once one does, it hears lumend's
+/// unasked word again, and the answer may bring a new list.
+const REDIAL: Duration = Duration::from_secs(30);
+const REDIALS: usize = 10;
+
+/// Lists and launches through luna, and asks lumend for the icon copy and
+/// the Privacy panel's read.
 pub struct LunaLauncher<B: Bus = Ls2> {
-    /// Shared with the thread that refreshes the icon copy.
+    /// Shared with the thread that lists again.
     bus: Arc<B>,
     /// Each tile's launch parameters, from the last list.
     params: HashMap<AppId, Value>,
     /// The icon copy's folder: `ICON_COPY`, but for tests.
     icon_copy: PathBuf,
-    /// The refresh of the icon copy, once started.
-    refresh: Option<JoinHandle<()>>,
-    /// The Privacy read under way: its answer comes on this.
-    privacy: Option<Receiver<Result<String, String>>>,
+    lumend: Box<dyn Link>,
+    /// Whether the copy was asked for: after the first list, and again
+    /// (`ASK_AGAIN`) after an answer that said nothing of it.
+    icons_asked: bool,
+    /// The copy's answer is still to come.
+    icons_waiting: bool,
+    /// When to ask for the copy again, and how many times it was.
+    ask_again_at: Option<Instant>,
+    asked_again: usize,
+    /// Since the kept connection ended: the asks made to connect again
+    /// (`REDIAL`), until lumend answers one.
+    redials: Option<usize>,
+    /// Whether the last list took icons from a copy.
+    listed_with_copy: bool,
+    /// The list made again once the copy changed, on its way.
+    relist: Option<Receiver<Result<Listed, String>>>,
+    /// Word of a copy came while that list was on its way: another after.
+    relist_again: bool,
+    /// A Privacy read is under way.
+    privacy_asked: bool,
+    /// Its answer, until taken.
+    privacy: Option<Result<privacy::State, String>>,
 }
 
 impl<B: Bus> LunaLauncher<B> {
+    /// The launcher on `bus`, with lumend over its socket in the jail.
     pub fn new(bus: B) -> Self {
+        Self::with_link(bus, Box::new(Lumend::system()))
+    }
+
+    pub fn with_link(bus: B, lumend: Box<dyn Link>) -> Self {
         Self {
             bus: Arc::new(bus),
             params: HashMap::new(),
             icon_copy: PathBuf::from(ICON_COPY),
-            refresh: None,
+            lumend,
+            icons_asked: false,
+            icons_waiting: false,
+            ask_again_at: None,
+            asked_again: 0,
+            redials: None,
+            listed_with_copy: false,
+            relist: None,
+            relist_again: false,
+            privacy_asked: false,
             privacy: None,
         }
     }
@@ -774,121 +887,205 @@ impl<B: Bus> LunaLauncher<B> {
     fn call(&self, uri: &str, payload: &Value) -> Result<Value, String> {
         timed_call(&*self.bus, uri, payload)
     }
+
+    /// Logs a list and keeps its launch parameters; the tiles.
+    fn take_list(&mut self, listed: Listed, what: &str) -> Vec<App> {
+        let icons = listed
+            .entries
+            .iter()
+            .filter(|e| e.app.icon.is_some())
+            .count();
+        info!(
+            "{what}{} tiles, {icons} with icons; left out {} launch points and {} unconnected inputs",
+            listed.entries.len(),
+            listed.skipped.launch_points,
+            listed.skipped.inputs
+        );
+        self.listed_with_copy = listed.copy;
+        // A tile a later list lacks stays on the home (`Home::set_icons`
+        // takes nothing away), so it keeps the parameters it had.
+        self.params.extend(
+            listed
+                .entries
+                .iter()
+                .map(|e| (e.app.id.clone(), e.params.clone())),
+        );
+        listed.entries.into_iter().map(|e| e.app).collect()
+    }
+
+    /// Asks for the copy, its answer to come through `hear_lumend`.
+    fn ask_icons(&mut self) {
+        self.icons_asked = true;
+        self.icons_waiting = true;
+        self.lumend.ask(Ask::Icons);
+    }
+
+    /// Asks again once `ASK_AGAIN` or `REDIAL` says, if it says so still.
+    fn ask_again_if_due(&mut self, now: Instant) {
+        if self.ask_again_at.is_some_and(|at| at <= now) && !self.icons_waiting {
+            self.ask_again_at = None;
+            self.ask_icons();
+        }
+    }
+
+    /// The next ask at `when`, unless one is due sooner.
+    fn ask_again_by(&mut self, when: Instant) {
+        self.ask_again_at = Some(self.ask_again_at.map_or(when, |at| at.min(when)));
+    }
+
+    /// What comes of an answer to `icons` that brings no new list: another
+    /// ask later, or none.
+    fn after_icons(&mut self, icons: &Result<Icons, String>, now: Instant) {
+        match self.redials {
+            // Lumend reached, or another answer in the meantime: the
+            // connection is back.
+            Some(_) if icons.is_ok() => self.redials = None,
+            Some(n) if n < REDIALS => {
+                self.redials = Some(n + 1);
+                self.ask_again_by(now + REDIAL);
+                return;
+            }
+            Some(_) => {
+                self.redials = None;
+                info!("lumend icons: no lumend since the connection ended; asked enough");
+                return;
+            }
+            None => {}
+        }
+        if wants_ask_again(icons) {
+            match ASK_AGAIN.get(self.asked_again) {
+                Some(wait) => {
+                    self.asked_again += 1;
+                    self.ask_again_by(now + *wait);
+                }
+                None => info!("lumend icons: asked enough; lumend says when it copies"),
+            }
+        }
+    }
 }
 
 impl<B: Bus + Send + 'static> LunaLauncher<B> {
-    /// Asks Homebrew Channel, once, to run `lumen-icons.sh`, on a thread of
-    /// its own that nothing waits for: the tiles keep the copy there is, and
-    /// the next start gets a new one. The call logs its own outcome.
-    fn refresh_icon_copy(&mut self) {
-        if self.refresh.is_some() {
+    /// What lumend said since the last look: the Privacy read's answer,
+    /// kept for `take_privacy`, and the copy's, which may start a new list.
+    fn hear_lumend(&mut self) {
+        for answer in self.lumend.answers() {
+            match answer {
+                Answer::Status(status) => {
+                    self.privacy = Some(status.map(|s| privacy_state(s.privacy)));
+                }
+                Answer::Icons(icons) => {
+                    self.icons_waiting = false;
+                    info!("lumend icons: {}", describe_icons(&icons));
+                    if wants_relist(&icons, self.listed_with_copy) {
+                        self.redials = None;
+                        self.start_relist();
+                    } else {
+                        self.after_icons(&icons, Instant::now());
+                    }
+                }
+                Answer::NewCopy(made) => {
+                    info!("lumend icons: {}, unasked", describe_icons(&Ok(made)));
+                    self.start_relist();
+                }
+                // Nothing comes unasked until a connection is made again:
+                // an ask in a while makes one.
+                Answer::Lost => {
+                    if self.redials.is_none() {
+                        self.redials = Some(1);
+                        self.asked_again = 0;
+                        self.ask_again_by(Instant::now() + REDIAL);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lists again on a thread of its own, which nothing waits for; one
+    /// asked for while a list is on its way follows it.
+    fn start_relist(&mut self) {
+        if self.relist.is_some() {
+            self.relist_again = true;
             return;
         }
+        let (send, listed) = mpsc::channel();
         let bus = Arc::clone(&self.bus);
+        let copy = self.icon_copy.clone();
         let spawned = std::thread::Builder::new()
-            .name("icon-copy".to_owned())
+            .name("relist".to_owned())
             .spawn(move || {
-                let payload = json!({ "command": COPY_COMMAND });
-                // Failures are logged by the call, and change nothing here.
-                let _ = timed(EXEC, || bus.call_within(EXEC, &payload, EXEC_TIMEOUT));
+                // The loop may have gone; then nobody wants it.
+                let _ = send.send(list_all(&*bus, &copy));
             });
         match spawned {
-            Ok(handle) => self.refresh = Some(handle),
-            Err(e) => info!("no thread for the icon copy: {e}"),
+            Ok(_) => self.relist = Some(listed),
+            Err(e) => info!("no thread for the new list: {e}"),
         }
     }
-}
-
-/// The Privacy read's answer from `exec`'s reply: its standard output, cut
-/// to `MAX_PRIVACY_BYTES` at a character, or why there is none, short
-/// enough for the panel (the log has the whole of it).
-fn privacy_output(reply: Result<Value, String>) -> Result<String, String> {
-    let reply = reply.map_err(|_| "no answer".to_owned())?;
-    let out = reply
-        .get("stdoutString")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "no output".to_owned())?;
-    let mut end = out.len().min(MAX_PRIVACY_BYTES);
-    while !out.is_char_boundary(end) {
-        end -= 1;
-    }
-    Ok(out[..end].to_owned())
 }
 
 impl<B: Bus + Send + 'static> Launcher for LunaLauncher<B> {
-    /// Asks for the three lists at once. Without launch points there is
-    /// nothing to show; without `listApps` no icon can be confined, so the
-    /// tiles show letters; without the inputs there are only apps. Icons the
-    /// jail cannot read come from the icon copy, if there is one, which is
-    /// then refreshed.
+    /// The tiles (`list_all`). After the first list it asks lumend for the
+    /// icon copy; a new one makes a new list (`take_relisted`).
     fn list(&mut self) -> Result<Vec<App>, LaunchError> {
-        let bus = &*self.bus;
-        let ask = &json!({});
-        let (points, apps, inputs) = std::thread::scope(|s| {
-            let spawn = move |uri: &'static str| {
-                std::thread::Builder::new().spawn_scoped(s, move || timed_call(bus, uri, ask))
-            };
-            let apps = spawn(LIST_APPS);
-            let inputs = spawn(LIST_INPUTS);
-            let points = timed_call(bus, LIST_LAUNCH_POINTS, ask);
-            (points, joined(apps), joined(inputs))
-        });
-        let points = points.map_err(LaunchError)?;
-        let apps = apps.unwrap_or_else(|_| json!({}));
-        let inputs = inputs.unwrap_or_else(|_| json!({}));
-        let copy = self.icon_copy.is_dir().then_some(self.icon_copy.as_path());
-        let (entries, skipped) = entries(&points, &apps, &inputs, &confine_or_copied(copy));
-        // A run cut off mid-swap leaves only lg-icons.old, which the next
-        // run puts back.
-        let mut old = self.icon_copy.clone().into_os_string();
-        old.push(".old");
-        if copy.is_some() || Path::new(&old).is_dir() {
-            self.refresh_icon_copy();
+        let listed = list_all(&*self.bus, &self.icon_copy).map_err(LaunchError)?;
+        let apps = self.take_list(listed, "");
+        if !self.icons_asked {
+            self.ask_icons();
         }
-        let icons = entries.iter().filter(|e| e.app.icon.is_some()).count();
-        info!(
-            "{} tiles, {icons} with icons; left out {} launch points and {} unconnected inputs",
-            entries.len(),
-            skipped.launch_points,
-            skipped.inputs
-        );
-        self.params = entries
-            .iter()
-            .map(|e| (e.app.id.clone(), e.params.clone()))
-            .collect();
-        Ok(entries.into_iter().map(|e| e.app).collect())
+        Ok(apps)
     }
 
-    /// Asks Homebrew Channel to run `lumen-privacy-read.sh`, on a thread of
-    /// its own; one read at a time.
+    /// Asks lumend's `status`; one read at a time.
     fn read_privacy(&mut self) {
-        if self.privacy.is_some() {
+        if self.privacy_asked {
             return;
         }
-        let (send, answer) = mpsc::channel();
-        let bus = Arc::clone(&self.bus);
-        let spawned = std::thread::Builder::new()
-            .name("privacy-read".to_owned())
-            .spawn(move || {
-                let payload = json!({ "command": PRIVACY_COMMAND });
-                let reply = timed(EXEC, || bus.call_within(EXEC, &payload, PRIVACY_TIMEOUT));
-                // The loop may have gone; then nobody wants it.
-                let _ = send.send(privacy_output(reply));
-            });
-        match spawned {
-            Ok(_) => self.privacy = Some(answer),
-            Err(e) => info!("no thread for the privacy read: {e}"),
-        }
+        self.privacy_asked = true;
+        self.privacy = None;
+        self.lumend.ask(Ask::Status);
     }
 
-    fn take_privacy(&mut self) -> Option<Result<String, String>> {
-        let answer = match self.privacy.as_ref()?.try_recv() {
-            Ok(answer) => answer,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("the read stopped".to_owned()),
-        };
-        self.privacy = None;
+    fn take_privacy(&mut self) -> Option<Result<privacy::State, String>> {
+        self.hear_lumend();
+        if !self.privacy_asked {
+            return None;
+        }
+        let answer = self.privacy.take()?;
+        self.privacy_asked = false;
         Some(answer)
+    }
+
+    fn relist_pending(&self) -> bool {
+        self.icons_waiting || self.relist.is_some()
+    }
+
+    fn ask_again_in(&self) -> Option<Duration> {
+        self.ask_again_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Also hears lumend (a copy it made unasked) and asks again when due,
+    /// at each pass of the home loop.
+    fn take_relisted(&mut self) -> Option<Vec<App>> {
+        self.hear_lumend();
+        self.ask_again_if_due(Instant::now());
+        let listed = match self.relist.as_ref()?.try_recv() {
+            Ok(listed) => listed,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the list's thread stopped".to_owned()),
+        };
+        self.relist = None;
+        // Word of a newer copy came while it was on its way.
+        if std::mem::take(&mut self.relist_again) {
+            self.start_relist();
+        }
+        match listed {
+            Ok(listed) => Some(self.take_list(listed, "listed again: ")),
+            Err(e) => {
+                info!("listed again: failed: {e}");
+                None
+            }
+        }
     }
 
     fn launch(&mut self, id: &AppId) -> Result<(), LaunchError> {
@@ -918,8 +1115,6 @@ mod tests {
     struct FakeBus {
         replies: HashMap<&'static str, Result<Value, String>>,
         sent: Mutex<Vec<(String, Value)>>,
-        /// The timeouts asked of `call_within`, by URI.
-        waited: Mutex<Vec<(String, Duration)>>,
     }
 
     impl FakeBus {
@@ -936,7 +1131,6 @@ mod tests {
             Self {
                 replies: replies.into_iter().collect(),
                 sent: Mutex::new(Vec::new()),
-                waited: Mutex::new(Vec::new()),
             }
         }
 
@@ -956,16 +1150,6 @@ mod tests {
                 .get(uri)
                 .cloned()
                 .unwrap_or_else(|| Err(format!("no fake reply for {uri}")))
-        }
-
-        fn call_within(
-            &self,
-            uri: &str,
-            payload: &Value,
-            timeout: Duration,
-        ) -> Result<Value, String> {
-            self.waited.lock().unwrap().push((uri.to_owned(), timeout));
-            self.call(uri, payload)
         }
     }
 
@@ -1248,7 +1432,7 @@ mod tests {
             { "id": "netflix", "title": "Netflix", "params": { "contentTarget": "x" } },
         ]});
         let bus = FakeBus::b9().answering(LIST_LAUNCH_POINTS, Ok(points));
-        let mut launcher = LunaLauncher::new(bus);
+        let mut launcher = on_fake(bus);
         let apps = launcher.list().unwrap();
         assert_eq!(apps[0].id.as_str(), "netflix");
         assert_eq!(apps[1].id.as_str(), LG_HOME, "last among the apps");
@@ -1274,10 +1458,10 @@ mod tests {
     #[test]
     fn a_refused_launch_reports_lunas_reason() {
         let refused = json!({ "returnValue": false, "errorText": "app not found\n" });
-        let mut launcher = LunaLauncher::new(FakeBus::b9().answering(LAUNCH, Ok(refused)));
+        let mut launcher = on_fake(FakeBus::b9().answering(LAUNCH, Ok(refused)));
         let err = launcher.launch(&AppId::new("nope")).unwrap_err();
         assert_eq!(err.to_string(), "app not found");
-        let mut launcher = LunaLauncher::new(FakeBus::b9().answering(LAUNCH, Ok(json!({}))));
+        let mut launcher = on_fake(FakeBus::b9().answering(LAUNCH, Ok(json!({}))));
         assert_eq!(
             launcher.launch(&AppId::new("x")).unwrap_err().to_string(),
             "no reason given"
@@ -1287,14 +1471,14 @@ mod tests {
     #[test]
     fn listing_needs_the_launch_points_and_nothing_else() {
         let failing = FakeBus::b9().answering(LIST_LAUNCH_POINTS, Err("bus down".to_owned()));
-        let err = LunaLauncher::new(failing).list().unwrap_err();
+        let err = on_fake(failing).list().unwrap_err();
         assert_eq!(err.to_string(), "bus down");
 
         // Without listApps nothing can be confined: no icons, but every tile.
         let bus = FakeBus::b9()
             .answering(LIST_APPS, Err("denied".to_owned()))
             .answering(LIST_INPUTS, Ok(json!({ "returnValue": false })));
-        let apps = LunaLauncher::new(bus).list().unwrap();
+        let apps = on_fake(bus).list().unwrap();
         assert_eq!(
             apps.len(),
             7,
@@ -1346,23 +1530,12 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_command_is_fixed_and_names_lumens_own_script() {
-        // Where the IPK installs Lumen.
+    fn the_icon_copy_is_in_lumens_own_folder() {
+        // Where the IPK installs Lumen, and lumend's icons.rs copies.
         const APP_DIR: &str =
             "/media/developer/apps/usr/palm/applications/io.github.sunnyside007.lumen.shell";
         assert!(APP_DIR.ends_with(&format!("/{SELF_ID}")));
         assert_eq!(ICON_COPY, format!("{APP_DIR}/lg-icons"));
-        assert_eq!(COPY_COMMAND, format!("/bin/sh {APP_DIR}/lumen-icons.sh"));
-        assert_eq!(
-            PRIVACY_COMMAND,
-            format!("/bin/sh {APP_DIR}/lumen-privacy-read.sh")
-        );
-        // Nothing a shell would read as more than one plain word.
-        assert!(
-            APP_DIR
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._".contains(&b))
-        );
     }
 
     /// Writes an empty file at `path` under `root`, making its folders.
@@ -1389,7 +1562,7 @@ mod tests {
             &copy,
             "/usr/palm/plugins/inputapps/assets/small/hometheater.png",
         );
-        // Where lumen-icons.sh puts LG Home's icon, which no launch point names.
+        // Where lumend puts LG Home's icon, which no launch point names.
         let lg_home = touch(
             &copy,
             "/usr/palm/applications/com.webos.app.home/assets/icon.png",
@@ -1480,131 +1653,363 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    /// Waits for the launcher's refresh of the icon copy to end.
-    fn wait_for_refresh(launcher: &LunaLauncher<FakeBus>) {
-        let started = Instant::now();
-        let refresh = launcher.refresh.as_ref().expect("a refresh started");
-        while !refresh.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(10), "no end");
-            std::thread::sleep(Duration::from_millis(1));
+    /// lumend as the launcher sees it: what it was asked, and the answers
+    /// a test gives it, shared with the test.
+    #[derive(Clone, Default)]
+    struct FakeLink {
+        asked: Arc<Mutex<Vec<Ask>>>,
+        answers: Arc<Mutex<Vec<Answer>>>,
+    }
+
+    impl FakeLink {
+        fn asked(&self) -> Vec<Ask> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn answer(&self, answer: Answer) {
+            self.answers.lock().unwrap().push(answer);
         }
     }
 
-    fn execs(launcher: &LunaLauncher<FakeBus>) -> Vec<Value> {
-        let sent = launcher.bus.sent.lock().unwrap();
-        sent.iter()
-            .filter(|(uri, _)| uri == EXEC)
-            .map(|(_, payload)| payload.clone())
-            .collect()
+    impl Link for FakeLink {
+        fn ask(&mut self, ask: Ask) {
+            self.asked.lock().unwrap().push(ask);
+        }
+
+        fn answers(&mut self) -> Vec<Answer> {
+            std::mem::take(&mut *self.answers.lock().unwrap())
+        }
     }
 
-    #[test]
-    fn the_copy_is_refreshed_once_and_only_if_there_is_one() {
-        let unchanged = json!({ "returnValue": true, "stdoutString": "lumen-icons: unchanged\n" });
-        let parent = temp_dir("no-copy");
-        let mut launcher = LunaLauncher {
-            icon_copy: parent.join("lg-icons"),
-            ..LunaLauncher::new(FakeBus::b9().answering(EXEC, Ok(unchanged.clone())))
+    /// The launcher on `bus`, its lumend the fake, its copy at `copy`.
+    fn launcher_at(bus: FakeBus, copy: &Path) -> (LunaLauncher<FakeBus>, FakeLink) {
+        let link = FakeLink::default();
+        let launcher = LunaLauncher {
+            icon_copy: copy.to_owned(),
+            ..LunaLauncher::with_link(bus, Box::new(link.clone()))
         };
-        launcher.list().unwrap();
-        assert!(launcher.refresh.is_none());
-        assert!(execs(&launcher).is_empty(), "no copy, no exec");
-        let _ = std::fs::remove_dir_all(&parent);
-
-        let copy = temp_dir("refresh");
-        let mut launcher = LunaLauncher {
-            icon_copy: copy.clone(),
-            ..LunaLauncher::new(FakeBus::b9().answering(EXEC, Ok(unchanged)))
-        };
-        launcher.list().unwrap();
-        wait_for_refresh(&launcher);
-        let first = launcher.refresh.as_ref().map(|h| h.thread().id());
-        launcher.list().unwrap();
-        assert_eq!(
-            launcher.refresh.as_ref().map(|h| h.thread().id()),
-            first,
-            "no second refresh"
-        );
-        assert_eq!(
-            execs(&launcher),
-            [json!({ "command": COPY_COMMAND })],
-            "the fixed command, once"
-        );
-        assert_eq!(
-            *launcher.bus.waited.lock().unwrap(),
-            [(EXEC.to_owned(), EXEC_TIMEOUT)],
-            "with its own timeout"
-        );
-        let _ = std::fs::remove_dir_all(&copy);
+        (launcher, link)
     }
 
-    /// Waits for the Privacy read's answer.
-    fn privacy_answer(launcher: &mut LunaLauncher<FakeBus>) -> Result<String, String> {
+    /// The launcher on `bus`, with no copy.
+    fn on_fake(bus: FakeBus) -> LunaLauncher<FakeBus> {
+        launcher_at(bus, Path::new("/nonexistent/lg-icons")).0
+    }
+
+    /// The new list, waited for.
+    fn relisted(launcher: &mut LunaLauncher<FakeBus>) -> Vec<App> {
         let started = Instant::now();
         loop {
-            if let Some(answer) = launcher.take_privacy() {
-                return answer;
+            if let Some(apps) = launcher.take_relisted() {
+                return apps;
             }
-            assert!(started.elapsed() < Duration::from_secs(10), "no answer");
+            assert!(launcher.relist_pending(), "no new list coming");
+            assert!(started.elapsed() < Duration::from_secs(10), "no new list");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
+    fn icon_of(apps: &[App], id: &str) -> Option<PathBuf> {
+        apps.iter()
+            .find(|a| a.id.as_str() == id)
+            .and_then(|a| a.icon.clone())
+    }
+
     #[test]
-    fn the_privacy_read_runs_its_fixed_script_and_hands_back_its_output() {
-        let out = "mode block\n--- rules\n--- jobs\n";
-        let reply = json!({ "returnValue": true, "stdoutString": out });
-        let mut launcher = LunaLauncher::new(FakeBus::b9().answering(EXEC, Ok(reply)));
+    fn the_first_list_asks_lumend_for_the_copy_and_a_new_one_brings_its_icons() {
+        let copy = temp_dir("relist").join("lg-icons");
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), &copy);
+        let apps = launcher.list().unwrap();
+        assert_eq!(icon_of(&apps, "netflix"), None, "no copy yet");
+        assert_eq!(link.asked(), [Ask::Icons]);
+        launcher.list().unwrap();
+        assert_eq!(link.asked(), [Ask::Icons], "once a run");
+        assert!(launcher.relist_pending(), "the copy's answer is to come");
+        assert_eq!(launcher.take_relisted(), None);
+        // lumend makes the copy, and says so.
+        let netflix = touch(
+            &copy,
+            "/media/cryptofs/apps/usr/palm/applications/netflix/LARGE_APP_ICON.png",
+        );
+        link.answer(Answer::Icons(Ok(Icons::Changed {
+            copied: 1,
+            refused: 0,
+        })));
+        let apps = relisted(&mut launcher);
+        assert_eq!(apps.len(), 11);
+        assert_eq!(icon_of(&apps, "netflix"), Some(netflix));
+        assert!(!launcher.relist_pending());
+        assert_eq!(launcher.take_relisted(), None, "once");
+        let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_copy_the_list_lacked_makes_a_new_list() {
+        let changed = Ok(Icons::Changed {
+            copied: 30,
+            refused: 0,
+        });
+        for (answer, listed_with_copy, again) in [
+            (changed.clone(), true, true),
+            (Ok(Icons::Recent), true, true),
+            (Ok(Icons::Unchanged), false, true),
+            (Ok(Icons::Unchanged), true, false),
+            (Ok(Icons::Busy), false, false),
+            (Ok(Icons::Off), false, false),
+            (
+                Ok(Icons::Failed(lumend_proto::IconsFault::Luna)),
+                false,
+                false,
+            ),
+            (Err("no lumend".to_owned()), false, false),
+        ] {
+            assert_eq!(
+                wants_relist(&answer, listed_with_copy),
+                again,
+                "{answer:?} {listed_with_copy}"
+            );
+        }
+        // Without lumend the list stands as it was, until an ask again.
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        assert_eq!(launcher.list().unwrap().len(), 11);
+        link.answer(Answer::Icons(Err("no lumend".to_owned())));
+        assert_eq!(launcher.take_relisted(), None);
+        assert!(!launcher.relist_pending());
+        assert_eq!(launcher.bus.sent.lock().unwrap().len(), 3, "one list");
+    }
+
+    #[test]
+    fn the_copys_answer_is_logged_in_words_the_bench_reads() {
+        assert_eq!(
+            describe_icons(&Ok(Icons::Changed {
+                copied: 30,
+                refused: 2
+            })),
+            "changed, 30 copied, 2 refused"
+        );
+        assert_eq!(describe_icons(&Ok(Icons::Unchanged)), "unchanged");
+        assert_eq!(
+            describe_icons(&Ok(Icons::Failed(lumend_proto::IconsFault::Folders))),
+            "FAILED (Folders)"
+        );
+        assert_eq!(
+            describe_icons(&Err("no lumend".to_owned())),
+            "no answer: no lumend"
+        );
+        assert_eq!(
+            describe_icons(&Err("no answer".to_owned())),
+            "asked, no answer in time"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_says_nothing_of_the_copy_is_asked_again_a_few_times() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        // No lumend, busy, silent, refused: asked again after 10, 30 and
+        // 90 s, then no more.
+        for (n, (answer, wait)) in [
+            (Err("no lumend".to_owned()), 10),
+            (Ok(Icons::Busy), 30),
+            (Err("no answer".to_owned()), 90),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            link.answer(Answer::Icons(answer));
+            assert_eq!(launcher.take_relisted(), None);
+            assert!(!launcher.relist_pending());
+            let due = launcher.ask_again_in().expect("asked again");
+            assert!(due <= Duration::from_secs(wait), "{due:?}");
+            assert!(due > Duration::from_secs(wait - 1), "{due:?}");
+            assert_eq!(link.asked().len(), n + 1, "not before it is due");
+            launcher.ask_again_at = Some(Instant::now());
+            assert_eq!(launcher.take_relisted(), None);
+            assert_eq!(link.asked().len(), n + 2);
+            assert!(launcher.relist_pending(), "its answer is to come");
+            assert_eq!(launcher.ask_again_in(), None);
+        }
+        link.answer(Answer::Icons(Err("lumend refused".to_owned())));
+        assert_eq!(launcher.take_relisted(), None);
+        assert_eq!(launcher.ask_again_in(), None, "asked enough");
+        assert_eq!(link.asked().len(), 4);
+        // A copy that failed, or icons off, is lumend's to try again.
+        for answer in [Icons::Failed(lumend_proto::IconsFault::Folders), Icons::Off] {
+            let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+            launcher.list().unwrap();
+            link.answer(Answer::Icons(Ok(answer)));
+            assert_eq!(launcher.take_relisted(), None);
+            assert_eq!(launcher.ask_again_in(), None, "{answer:?}");
+            assert!(!launcher.relist_pending());
+        }
+        // An ask again that finds the copy made moments ago lists again.
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Busy)));
+        launcher.take_relisted();
+        launcher.ask_again_at = Some(Instant::now());
+        launcher.take_relisted();
+        link.answer(Answer::Icons(Ok(Icons::Recent)));
+        assert_eq!(relisted(&mut launcher).len(), 11);
+    }
+
+    #[test]
+    fn lumends_word_of_a_copy_made_unasked_brings_a_new_list() {
+        let copy = temp_dir("unasked").join("lg-icons");
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), &copy);
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        assert_eq!(launcher.take_relisted(), None);
+        assert!(!launcher.relist_pending(), "nothing more to wait for");
+        // Later the walk makes the copy, and lumend says so.
+        let netflix = touch(
+            &copy,
+            "/media/cryptofs/apps/usr/palm/applications/netflix/LARGE_APP_ICON.png",
+        );
+        link.answer(Answer::NewCopy(Icons::Changed {
+            copied: 1,
+            refused: 0,
+        }));
+        let apps = relisted(&mut launcher);
+        assert_eq!(icon_of(&apps, "netflix"), Some(netflix));
+        assert_eq!(link.asked(), [Ask::Icons], "nothing asked for it");
+        let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+    }
+
+    #[test]
+    fn a_lost_connection_is_made_again_by_an_ask_in_a_while() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        assert_eq!(launcher.take_relisted(), None);
+        assert_eq!(launcher.ask_again_in(), None, "a failure is lumend's");
+        // lumend stops, or starts again: the kept connection ends.
+        let lost = |launcher: &mut LunaLauncher<FakeBus>| {
+            link.answer(Answer::Lost);
+            assert_eq!(launcher.take_relisted(), None);
+            let due = launcher.ask_again_in().expect("an ask to connect again");
+            assert!(
+                due <= REDIAL && due > REDIAL - Duration::from_secs(1),
+                "{due:?}"
+            );
+        };
+        lost(&mut launcher);
+        // While no lumend answers: every REDIAL, REDIALS asks, then none.
+        let before = link.asked().len();
+        while launcher.ask_again_in().is_some() {
+            launcher.ask_again_at = Some(Instant::now());
+            assert_eq!(launcher.take_relisted(), None);
+            link.answer(Answer::Icons(Err("no lumend".to_owned())));
+            assert_eq!(launcher.take_relisted(), None);
+            assert!(link.asked().len() - before <= REDIALS, "bounded");
+        }
+        assert_eq!(link.asked().len() - before, REDIALS);
+        assert!(!launcher.relist_pending());
+        // Lost again, and lumend back: its copy, there now, brings a new
+        // list, and nothing more is asked.
+        lost(&mut launcher);
+        launcher.ask_again_at = Some(Instant::now());
+        launcher.take_relisted();
+        link.answer(Answer::Icons(Ok(Icons::Recent)));
+        assert_eq!(relisted(&mut launcher).len(), 11);
+        assert_eq!(launcher.ask_again_in(), None);
+        assert_eq!(launcher.redials, None);
+    }
+
+    #[test]
+    fn word_of_a_copy_while_a_new_list_is_on_its_way_brings_another_after() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
+        launcher.list().unwrap();
+        link.answer(Answer::Icons(Ok(Icons::Failed(
+            lumend_proto::IconsFault::Luna,
+        ))));
+        link.answer(Answer::NewCopy(Icons::Recent));
+        link.answer(Answer::NewCopy(Icons::Changed {
+            copied: 1,
+            refused: 0,
+        }));
+        relisted(&mut launcher);
+        assert!(launcher.relist_pending(), "another follows");
+        relisted(&mut launcher);
+        assert!(!launcher.relist_pending());
+        assert_eq!(launcher.bus.sent.lock().unwrap().len(), 9, "three lists");
+    }
+
+    #[test]
+    fn a_tile_a_later_list_lacks_keeps_its_launch_parameters() {
+        let points = |list: Value| {
+            FakeBus::b9().answering(
+                LIST_LAUNCH_POINTS,
+                Ok(json!({ "returnValue": true, "launchPoints": list })),
+            )
+        };
+        let mut launcher = on_fake(points(json!([
+            { "id": "netflix", "title": "Netflix", "params": { "contentTarget": "x" } },
+        ])));
+        launcher.list().unwrap();
+        let later = list_all(&points(json!([])), Path::new("/nonexistent")).unwrap();
+        launcher.take_list(later, "listed again: ");
+        launcher.launch(&AppId::new("netflix")).unwrap();
+        let sent = launcher.bus.sent.lock().unwrap();
+        assert_eq!(
+            sent.last(),
+            Some(&(
+                LAUNCH.to_owned(),
+                json!({ "id": "netflix", "params": { "contentTarget": "x" } })
+            ))
+        );
+    }
+
+    #[test]
+    fn the_privacy_read_asks_lumend_and_hands_back_the_panels_state() {
+        let (mut launcher, link) = launcher_at(FakeBus::b9(), Path::new("/nonexistent"));
         assert_eq!(launcher.take_privacy(), None, "none asked for");
         launcher.read_privacy();
-        assert_eq!(privacy_answer(&mut launcher), Ok(out.to_owned()));
-        assert_eq!(launcher.take_privacy(), None, "once");
-        assert_eq!(execs(&launcher), [json!({ "command": PRIVACY_COMMAND })]);
-        assert_eq!(
-            *launcher.bus.waited.lock().unwrap(),
-            [(EXEC.to_owned(), PRIVACY_TIMEOUT)]
-        );
-        // A second read is a new call.
         launcher.read_privacy();
-        privacy_answer(&mut launcher).unwrap();
-        assert_eq!(execs(&launcher).len(), 2);
-    }
-
-    #[test]
-    fn a_failed_privacy_read_says_why_in_a_few_words() {
-        for (reply, why) in [
-            (
-                Err("Service does not exist: org.webosbrew.hbchannel.service.".to_owned()),
-                "no answer",
-            ),
-            (
-                Ok(json!({ "returnValue": false, "errorText": "Command failed" })),
-                "no answer",
-            ),
-            (Ok(json!({ "returnValue": true })), "no output"),
-        ] {
-            let mut launcher = LunaLauncher::new(FakeBus::b9().answering(EXEC, reply));
-            launcher.read_privacy();
-            assert_eq!(privacy_answer(&mut launcher), Err(why.to_owned()));
-        }
-        let long = "é".repeat(MAX_PRIVACY_BYTES);
-        let cut = privacy_output(Ok(json!({ "stdoutString": long }))).unwrap();
-        assert_eq!(cut.len(), MAX_PRIVACY_BYTES, "cut at a character");
-    }
-
-    #[test]
-    fn a_copy_cut_off_mid_swap_is_still_refreshed() {
-        // The script restores lg-icons.old when lg-icons is missing.
-        let parent = temp_dir("refresh-old");
-        std::fs::create_dir_all(parent.join("lg-icons.old")).unwrap();
-        let mut launcher = LunaLauncher {
-            icon_copy: parent.join("lg-icons"),
-            ..LunaLauncher::new(FakeBus::b9().answering(EXEC, Ok(json!({ "returnValue": true }))))
+        assert_eq!(link.asked(), [Ask::Status], "one read at a time");
+        assert_eq!(launcher.take_privacy(), None, "not yet");
+        let status = lumend_proto::Status {
+            privacy: lumend_proto::Privacy {
+                guard: Some(lumend_proto::Guard {
+                    mode: GuardMode::Block,
+                    running: true,
+                    lookups_today: 6789,
+                    blocked_today: 512,
+                    would_block_today: 0,
+                }),
+                port_closed: Some(true),
+                jobs_running: Some(0),
+            },
+            ..Default::default()
         };
-        launcher.list().unwrap();
-        wait_for_refresh(&launcher);
-        assert_eq!(execs(&launcher).len(), 1);
-        let _ = std::fs::remove_dir_all(&parent);
+        link.answer(Answer::Status(Ok(status)));
+        assert_eq!(launcher.take_privacy(), Some(Ok(privacy::b9())));
+        assert_eq!(launcher.take_privacy(), None, "once");
+        // A second read is a new ask, and a failed one says why.
+        launcher.read_privacy();
+        link.answer(Answer::Status(Err("no lumend".to_owned())));
+        assert_eq!(launcher.take_privacy(), Some(Err("no lumend".to_owned())));
+        assert_eq!(link.asked(), [Ask::Status, Ask::Status]);
+        // An unknown mode and every field unknown read as such.
+        let odd = privacy_state(lumend_proto::Privacy {
+            guard: Some(lumend_proto::Guard {
+                mode: GuardMode::Other,
+                running: false,
+                lookups_today: 999_999_999,
+                blocked_today: 0,
+                would_block_today: 0,
+            }),
+            port_closed: None,
+            jobs_running: None,
+        });
+        let guard = odd.guard.unwrap();
+        assert_eq!(guard.mode, privacy::Mode::Other);
+        assert_eq!(guard.lookups_today, 999_999_999);
+        assert_eq!((odd.port_closed, odd.jobs_running), (None, None));
     }
 
     #[test]
@@ -1612,29 +2017,10 @@ mod tests {
         let bus = fake_bus(5000);
         let started = Instant::now();
         let err = bus
-            .call_within(EXEC, &json!({}), Duration::from_millis(30))
+            .call_for(LAUNCH, &json!({}), Duration::from_millis(30))
             .unwrap_err();
         assert_eq!(err, "no reply in 30 ms");
         assert!(started.elapsed() < Duration::from_secs(4));
-    }
-
-    #[test]
-    fn a_failed_refresh_leaves_the_list_alone() {
-        let copy = temp_dir("refresh-fails");
-        for reply in [
-            Err("Service does not exist: org.webosbrew.hbchannel.service.".to_owned()),
-            Ok(json!({ "returnValue": false, "errorText": "Command failed" })),
-        ] {
-            let mut launcher = LunaLauncher {
-                icon_copy: copy.clone(),
-                ..LunaLauncher::new(FakeBus::b9().answering(EXEC, reply))
-            };
-            let apps = launcher.list().unwrap();
-            assert_eq!(apps.len(), 11);
-            wait_for_refresh(&launcher);
-            assert_eq!(execs(&launcher).len(), 1);
-        }
-        let _ = std::fs::remove_dir_all(&copy);
     }
 
     /// What the fake libluna-service2 below does and saw, one per test
