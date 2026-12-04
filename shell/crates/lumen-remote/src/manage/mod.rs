@@ -26,7 +26,8 @@
 //! 7. the server, with web-start.sh's command line, in a session of its
 //!    own, its output in lumen-remote.out; up to 10 s for its `listening`
 //!    line. If it doesn't come, its output is shown, the server stopped and
-//!    the rule taken out again, if this start put it in.
+//!    the rule taken out again, if this start put it in, but never while
+//!    the server still runs.
 //!
 //! `stop`: SIGTERM to every server, SIGKILL to any left after 5 s, then
 //! every REJECT on tcp 8443 taken out by its number (at most ten), and a
@@ -433,16 +434,28 @@ fn serve(os: &mut dyn Os, conf: &Conf) -> u8 {
         }
     }
     os.warn(&format!("{START}: lumen-remote did not start:"));
-    match spawned {
-        Err(why) => os.warn(&why),
+    let ended = match spawned {
+        Err(why) => {
+            os.warn(&why);
+            true
+        }
         Ok(pid) => {
             for line in os.read(OUT).unwrap_or_default().lines() {
                 os.warn(line);
             }
-            end_spawned(os, pid);
+            end_spawned(os, pid)
         }
+    };
+    if !added {
+        return 1;
     }
-    if added && let Err(why) = rule(os, "-D", &conf.allow) {
+    // Fail closed: while what it started runs, the rule stays in front of
+    // it.
+    if !ended {
+        os.warn(&format!(
+            "{START}: the {PORT} rule stays while it runs; tools/remote.sh web stop stops it and takes the rule out"
+        ));
+    } else if let Err(why) = rule(os, "-D", &conf.allow) {
         os.warn(&format!("{START}: iptables: {why}"));
         os.warn(&format!(
             "{START}: the {PORT} rule is still there; tools/remote.sh web stop takes it out"
@@ -457,16 +470,17 @@ fn listening(os: &mut dyn Os) -> bool {
 }
 
 /// The server this start began, stopped as `stop` would: signalled only
-/// while it runs, since an ended child's pid is no longer ours.
-fn end_spawned(os: &mut dyn Os, pid: u32) {
+/// while it runs, since an ended child's pid is no longer ours. Whether it
+/// has ended.
+fn end_spawned(os: &mut dyn Os, pid: u32) -> bool {
     for (hard, ticks) in [(false, STOP_TICKS), (true, KILL_TICKS)] {
         if !os.spawned_running() {
-            return;
+            return true;
         }
         let _ = os.signal(pid, hard);
         for _ in 0..ticks {
             if !os.spawned_running() {
-                return;
+                return true;
             }
             os.sleep(TICK);
         }
@@ -474,6 +488,7 @@ fn end_spawned(os: &mut dyn Os, pid: u32) {
     os.warn(&format!(
         "{START}: lumen-remote (pid {pid}) still runs after SIGKILL"
     ));
+    false
 }
 
 /// Waits up to `ticks` for every server to end.

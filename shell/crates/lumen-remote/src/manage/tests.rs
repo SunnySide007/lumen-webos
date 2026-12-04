@@ -861,15 +861,20 @@ fn a_server_that_never_listens_is_stopped_after_ten_seconds() {
     );
     assert_eq!(os.pids(), [1, 700]);
 
-    // One that outlives SIGKILL is named.
+    // One that outlives SIGKILL is named, and keeps the rule in front of
+    // it: start fails closed.
     let mut os = Fake::installed();
     os.server = Server::Hangs(Dies::Never);
     assert_eq!(start(&mut os), 1);
     assert_eq!(
-        os.warned.last().unwrap(),
-        "lumen-remote start: lumen-remote (pid 5000) still runs after SIGKILL"
+        os.warned[1..],
+        [
+            "lumen-remote start: lumen-remote (pid 5000) still runs after SIGKILL",
+            "lumen-remote start: the 8443 rule stays while it runs; tools/remote.sh web stop stops it and takes the rule out",
+        ]
     );
-    assert!(os.rules.is_empty());
+    assert_eq!(os.rules, [ours_line(NET, 8443)]);
+    assert!(!os.log.iter().any(|l| l.starts_with("iptables -D")));
 }
 
 #[test]
