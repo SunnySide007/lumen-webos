@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,13 @@ use lumen_remote_link::{Event, Session, ssh};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// One test at a time writes its fake ssh and starts it. The tests are
+/// threads of one process: a fork in one while another has its new script
+/// open for writing leaves the child holding that file until it execs, and
+/// running the script then fails with "Text file busy" (ETXTBSY), as CI saw
+/// on 2026-12-04.
+static SPAWN: Mutex<()> = Mutex::new(());
 
 /// lumen-ctl beside this test's own binary: target/<profile>/lumen-ctl.
 fn lumen_ctl() -> PathBuf {
@@ -41,6 +49,7 @@ impl Tv {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake_ssh = dir.join("ssh");
+        let spawning = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::write(
             &fake_ssh,
             format!(
@@ -67,6 +76,7 @@ impl Tv {
             },
         )
         .unwrap();
+        drop(spawning);
         Self {
             session,
             events,
