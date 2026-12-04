@@ -15,8 +15,10 @@ setup() {
     echo "root:x:0:0:root:/home/root:/bin/sh" >"$R/etc/passwd"
     echo "root:x:0:" >"$R/etc/group"
 
+    chmod 755 "$R/var/lib/lumen"
+
     # As in remote.bats: /var/lib/, /var/luna/ and /etc/ moved under $R,
-    # root's uid the test's own.
+    # root's uid the test's own (FAKE_ROOT_UID: another, for the doors).
     cat >"$T/tv.sh" <<'EOF'
 #!/bin/sh
 printf '%s|%s\n' "$1" "$2" >>"$CALLS"
@@ -24,6 +26,7 @@ on_tv() {
     sed -e "s|\([^\"]\)/var/lib/|\1$R/var/lib/|g" -e "s|^/var/lib/|$R/var/lib/|" \
         -e "s|/var/luna/|$R/var/luna/|g" \
         -e "s|/etc/passwd|$R/etc/passwd|g" -e "s|/etc/group|$R/etc/group|g" \
+        -e "s|^ROOT_UID=0\$|ROOT_UID=${FAKE_ROOT_UID:-$(id -u)}|" \
         -e 's/"\$3" != 0/"$3" != '"$(id -u)"'/' -e "s/chown -R 0:0/chown -R $(id -u):$(id -g)/"
 }
 case $1 in
@@ -171,6 +174,13 @@ serve() {
 
 serving() {
     pgrep -f "^$D/lumen-remote " >/dev/null
+}
+
+# A file's mode as ls -ldn shows it, as the doors read it.
+mode_of() {
+    # shellcheck disable=SC2046,SC2012
+    set -- $(ls -ldn "$1")
+    echo "$1"
 }
 
 # busybox's timeout before 1.30, as on the B9: `timeout [-t SECS] [-s SIG]
@@ -343,6 +353,47 @@ name lumen-tv.lan" ]
     [[ "$output" == *"no $D/lumen-remote: tools/remote.sh web install first"* ]]
 }
 
+@test "web start runs nothing from a folder or binary others may change, and says why" {
+    web_installed
+    for f in "$R/var/lib/lumen" "$D" "$D/lumen-remote"; do
+        for who in g o; do
+            chmod "$who+w" "$f"
+            remote web start
+            [ "$status" -eq 1 ]
+            [ "$output" = "web-start: $f is writable by others ($(mode_of "$f")); nothing done" ]
+            chmod "$who-w" "$f"
+        done
+    done
+    FAKE_ROOT_UID=99999 remote web start
+    [ "$status" -eq 1 ]
+    [ "$output" = "web-start: $R/var/lib/lumen is owned by uid $(id -u), not root; nothing done" ]
+    ! grep -q '^bin|' "$CALLS"
+    remote web start
+    [ "$status" -eq 0 ]
+}
+
+@test "web start runs no link and nothing that isn't a program" {
+    web_installed
+    mv "$D/lumen-remote" "$T/real"
+    ln -s "$T/real" "$D/lumen-remote"
+    remote web start
+    [ "$status" -eq 1 ]
+    [ "$output" = "web-start: $D/lumen-remote is a link; nothing done" ]
+    rm "$D/lumen-remote"
+    mkdir -m 700 "$D/lumen-remote"
+    remote web start
+    [ "$status" -eq 1 ]
+    [ "$output" = "web-start: $D/lumen-remote is not a program; nothing done" ]
+    rmdir "$D/lumen-remote"
+    mv "$T/real" "$D/lumen-remote"
+    mv "$D" "$T/remote"
+    ln -s "$T/remote" "$D"
+    remote web start
+    [ "$status" -eq 1 ]
+    [ "$output" = "web-start: $D is a link; nothing done" ]
+    ! grep -q '^bin|' "$CALLS"
+}
+
 @test "web start becomes lumen-remote start, whose status is web start's" {
     web_installed
     remote web start
@@ -442,6 +493,40 @@ iptables -L INPUT -n --line-numbers" ]
     [[ "$output" == *"web-stop: no 8443 rule"* ]]
     [ ! -s "$T/rules" ]
     ! serving
+}
+
+# web stop with a server and its rule, a binary it must not ask, and "$1"
+# what it says why: the undo is web-stop.sh's alone.
+stop_without_asking() {
+    serve
+    reject 192.168.86.0/24 >"$T/rules"
+    remote web stop
+    [ "$status" -eq 0 ]
+    ! grep -q '^bin|' "$CALLS"
+    [[ "$output" == *"web-stop: $1; web-stop.sh does it alone"* ]]
+    [[ "$output" == *"web-stop: lumen-remote stopped"* ]]
+    [[ "$output" == *"web-stop: no 8443 rule"* ]]
+    [ ! -s "$T/rules" ]
+    ! serving
+}
+
+@test "web stop asks no binary that isn't root's alone, and still does the undo" {
+    web_installed
+    chmod g+w "$D/lumen-remote"
+    stop_without_asking "$D/lumen-remote is writable by others ($(mode_of "$D/lumen-remote")), so lumen-remote stop is not asked"
+    chmod g-w "$D/lumen-remote"
+    chmod o+w "$D"
+    stop_without_asking "$D is writable by others ($(mode_of "$D")), so lumen-remote stop is not asked"
+    chmod o-w "$D"
+    export FAKE_ROOT_UID=99999
+    stop_without_asking "$R/var/lib/lumen is owned by uid $(id -u), not root, so lumen-remote stop is not asked"
+    unset FAKE_ROOT_UID
+    mv "$D/lumen-remote" "$T/real"
+    ln -s "$T/real" "$D/lumen-remote"
+    stop_without_asking "$D/lumen-remote is a link, so lumen-remote stop is not asked"
+    rm "$D/lumen-remote"
+    mkdir -m 700 "$D/lumen-remote"
+    stop_without_asking "$D/lumen-remote is not a program, so it is not asked"
 }
 
 @test "web stop fails when it cannot list INPUT, and gives no all-clear" {

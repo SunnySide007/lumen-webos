@@ -46,7 +46,8 @@
 #                              with an INPUT rule, then start lumen-remote,
 #                              by hand: it lasts until web stop or a reboot.
 #                              profiles/remote/web-start.sh checks the kill
-#                              switch, then runs lumen-remote start on the TV
+#                              switch and that the binary is root's alone,
+#                              then runs lumen-remote start on the TV
 #   tools/remote.sh web stop   stop it and take the rule out:
 #                              profiles/remote/web-stop.sh runs lumen-remote
 #                              stop, then does the same in sh, so it works
